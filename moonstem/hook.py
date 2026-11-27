@@ -1,0 +1,151 @@
+"""Claude Code hook: automatic recall on every message you send.
+
+Claude Code runs `python -m moonstem hook` when you submit a message (the UserPromptSubmit event),
+passing JSON on stdin: {"prompt": "...", "cwd": "...", "session_id": "...", ...}.
+If Moonstem has relevant memories, we print JSON that attaches a small context block (~300
+tokens) to the message. Claude reads it like extra notes beside your message.
+
+Rules: stay fast, stay quiet when there's nothing good, and never break the user's message.
+Any error is logged to ~/.moonstem/hook.log and the message goes through untouched.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+import traceback
+
+from .db import default_path
+from .text import STOP, TOKEN
+
+BUDGET = 300           # tokens attached per message
+# Attach memory when the best match is at least this relevant. Tuned with tests/eval_hook.py and
+# checked on held-out questions: 0.12 found every answer, and attached loosely-labelled noise
+# to ~7% of unrelated messages (~115 tokens). 0.25 (the first guess) silently missed ~1 in 3 answers.
+HOOK_MIN = 0.12
+# Messages made only of these (plus filler words) are acknowledgements: nothing to search for.
+ACK = set("""ok okay k kk yes yeah yea yep yup ya sure alright alr aight right fine cool nice great
+awesome perfect good sounds thanks thank thx ty np continue go ahead proceed next done got gotcha
+lol lmao haha hmm hm wait idk please pls yah bet word true agreed lets let love""".split())
+
+
+def build_context(prompt: str, path=None, vault=None) -> str | None:
+    """The memory block for a message, or None when there's nothing worth attaching."""
+    block, relevance = candidate(prompt, path, vault)
+    return block if block and relevance >= HOOK_MIN else None
+
+
+# Added to every message with substance, so Claude saves as it goes (it already has the whole
+# conversation in front of it, so saving is just a small tool call: no one else re-reads the chat).
+SAVE_NOTE = ("Moonstem: if this message tells you anything lasting about the user or their projects "
+             "(a fact, decision, preference, plan, person, deadline, something they're learning), save it "
+             "with memory_remember, or memory_update if a note already covers it, as you answer, and mention "
+             "it in a few words. Skip small talk, one-off requests and things already saved.")
+TITLE = re.compile(r"^(?:## |- )(.+?) \[id:", re.M)
+
+
+def substantive(prompt: str) -> bool:
+    """Worth a save reminder: not a slash command, not just "ok"/"thanks", and a few real words."""
+    prompt = (prompt or "").strip()
+    if not prompt or prompt.startswith("/"):
+        return False
+    words = [w for w in TOKEN.findall(prompt.lower()) if w not in STOP]
+    return sum(w not in ACK for w in words) >= 3
+
+
+def hook_output(context: str | None, prompt: str | None = None) -> str:
+    """What Claude Code expects back from a UserPromptSubmit hook ('' = attach nothing).
+
+    additionalContext: the recalled memory (if any) plus, for messages with substance, the save
+    reminder. systemMessage: a one-line note shown to the user, so they can see Moonstem working."""
+    parts, shown = [], None
+    if context:
+        parts.append(context)
+        titles = TITLE.findall(context)
+        if titles:
+            extra = f" +{len(titles) - 3}" if len(titles) > 3 else ""
+            shown = "🌙 Moonstem recalled: " + " · ".join(titles[:3]) + extra
+    if prompt is not None and substantive(prompt):
+        parts.append(SAVE_NOTE)
+    if not parts:
+        return ""
+    out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": chr(10).join(parts)}}
+    if shown:
+        out["systemMessage"] = shown
+    return json.dumps(out, ensure_ascii=False)
+
+
+def candidate(prompt: str, path=None, vault=None) -> tuple[str | None, float]:
+    """The block the hook *would* attach, plus how relevant its best match is (0..1).
+    Kept separate from the threshold so it can be evaluated and tuned.
+
+    vault: an already-open Vault (the background service passes its own, with full meaning
+    search loaded). Without one, a read-only "lite" Vault is opened just for this message.
+    """
+    prompt = (prompt or "").strip()
+    if not prompt or prompt.startswith("/"):
+        return None, 0.0                 # empty, or a slash command
+    words = [w for w in TOKEN.findall(prompt.lower()) if w not in STOP]
+    if not any(w not in ACK for w in words):
+        return None, 0.0                 # "ok", "yeah sure", "continue": just an acknowledgement
+    if vault is not None:
+        return _search(vault, prompt)
+    path = path or default_path()
+    if not path.exists():
+        return None, 0.0                 # no memory yet: don't create an empty one just to search it
+
+    from .db import SchemaError
+    from .vault import Vault
+    try:
+        reader = Vault(path, readonly=True, lite=True)
+    except SchemaError:                  # older schema: open normally once to upgrade it, then read
+        Vault(path).close()
+        reader = Vault(path, readonly=True, lite=True)
+    with reader as v:
+        return _search(v, prompt)
+
+
+def _search(v, prompt: str) -> tuple[str | None, float]:
+    universe, query = "real", prompt[:2000]
+    lowered = f" {' '.join(TOKEN.findall(prompt.lower()))} "
+    for u in v.universes():              # "in Varn, ..." → search that world instead of real life
+        name = u["name"].replace("-", " ")
+        if u["kind"] == "fiction" and f" {name} " in lowered:
+            universe = u["name"]
+            # The name picks the world; it isn't a search word (every note there mentions it).
+            query = re.sub(r"\b" + re.escape(name) + r"\b", " ", query, flags=re.IGNORECASE)
+            break
+    result = v.recaller.run(query, universe, k=8)
+    if not result["hits"]:
+        return None, 0.0
+    relevance = result.get("relevance", 0.0)
+    block = v.recaller.pack(result, BUDGET, universe)
+    return ("Moonstem memory, auto-recalled for this message (use the memory_* tools for more, "
+            "or to save anything new):" + chr(10) + block), relevance
+
+
+def main() -> int:
+    t0 = time.time()
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")   # -sig: tolerate a BOM
+        data = json.loads(raw or "{}")
+        prompt = data.get("prompt", "")
+        out = hook_output(build_context(prompt), prompt)
+        if out:
+            sys.stdout.reconfigure(encoding="utf-8")
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        # We only get here when the background service didn't answer (the fast path failed):
+        # start it now, so the next message is fast. Does nothing unless it was installed.
+        from .daemon import start_in_background
+        start_in_background()
+    except Exception:                    # never block the user's message because of us
+        try:
+            log = default_path().parent / "hook.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"--- {time.ctime()} ({time.time() - t0:.2f}s)\n{traceback.format_exc()}\n")
+        except Exception:
+            pass
+    return 0

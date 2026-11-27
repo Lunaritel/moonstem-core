@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moonstem Studio</title>
+<!-- ?v=<stamp> from the launcher: a new address after each update, so the window never uses a stale cached copy -->
+<script>document.write('<link rel="stylesheet" href="studio.css' + location.search + '">');</script>
+<noscript><link rel="stylesheet" href="studio.css"></noscript>
+<!--SNAPSHOT-->
+</head>
+<body>
+<div class="app" id="app">
+  <h1 class="visually-hidden" id="screen-title">Moonstem Studio: memory map</h1>
+  <header class="topbar">
+    <a class="brand" href="#" aria-label="Moonstem Studio">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <mask id="moon-cut"><rect width="32" height="32" fill="#fff"/><circle cx="20.6" cy="8.4" r="8.2" fill="#000"/></mask>
+        <circle cx="15.5" cy="12.5" r="9.6" fill="var(--accent)" mask="url(#moon-cut)"/>
+        <path d="M15.5 20.5Q16.4 25.6 11.6 27.6" fill="none" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round"/>
+        <circle cx="11.4" cy="27.7" r="2.3" fill="var(--accent)"/>
+      </svg>
+      <span class="wordmark">Moonstem</span><span class="product">Studio</span>
+    </a>
+
+    <form class="ask" id="ask" role="search" autocomplete="off">
+      <label class="visually-hidden" for="ask-input">Ask what the AI would recall</label>
+      <svg class="ask-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m10.4 10.4 3.4 3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      <input id="ask-input" type="search" placeholder="Ask anything to see what your AI would recall" spellcheck="false">
+      <button type="button" class="ask-clear" id="ask-clear" aria-label="Clear" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </form>
+
+    <div class="topbar-meta" id="topbar-meta"></div>
+
+    <div class="switcher">
+      <button class="switcher-button" id="switcher-button" aria-haspopup="listbox" aria-expanded="false">
+        <span class="switcher-kind" id="switcher-kind">Universe</span>
+        <span class="switcher-name" id="switcher-name">Main</span>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <ul class="switcher-menu" id="switcher-menu" role="listbox" hidden></ul>
+    </div>
+  </header>
+
+  <aside class="sidebar" id="sidebar">
+    <section class="side-block fold" id="fold-sections">
+      <h2><button type="button" class="fold-head" data-fold="sections" aria-expanded="true" aria-controls="sections-body">
+        <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Sections</span><span class="fold-count" id="sections-count"></span></button></h2>
+      <div class="fold-body" id="sections-body">
+        <label class="visually-hidden" for="section-search">Search sections</label>
+        <input class="field side-search" id="section-search" placeholder="Search sections" autocomplete="off" hidden>
+        <div id="sections"></div>
+      </div>
+    </section>
+    <section class="side-block fold" id="fold-spaces">
+      <h2><button type="button" class="fold-head" data-fold="spaces" aria-expanded="true" aria-controls="spaces-body">
+        <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span id="spaces-title">Spaces</span><span class="fold-count" id="spaces-count"></span></button></h2>
+      <div class="fold-body" id="spaces-body"><ul class="space-list" id="spaces"></ul></div>
+    </section>
+  </aside>
+
+  <main class="canvas-wrap">
+    <canvas id="space" class="space" aria-hidden="true"></canvas>
+    <div id="cy" class="canvas" aria-label="Memory map"></div>
+    <div class="canvas-empty" id="canvas-empty" hidden></div>
+    <div class="canvas-legend" id="legend">
+      <span><i class="dot"></i>Note</span>
+      <span><i class="dot hollow"></i>Placeholder</span>
+      <span><i class="dot ringed"></i>Bridge</span>
+      <span><i class="dot lit"></i>Recalled</span>
+      <span><i class="line strong"></i>Deliberate link</span>
+      <span><i class="line"></i>Automatic link</span>
+    </div>
+    <button class="round panel-toggle" id="panel-toggle" aria-label="Hide the side panel" aria-pressed="false" title="Hide the side panel">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 3v10" stroke="currentColor" stroke-width="1.3"/></svg></button>
+    <div class="canvas-tools">
+      <button class="round" id="zoom-in" aria-label="Zoom in"><svg viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+      <button class="round" id="zoom-out" aria-label="Zoom out"><svg viewBox="0 0 16 16"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+      <button class="round" id="zoom-fit" aria-label="Fit to screen"><svg viewBox="0 0 16 16"><path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+  </main>
+
+  <aside class="panel" id="panel" aria-live="polite"></aside>
+</div>
+
+<script src="vendor/cytoscape.min.js"></script>
+<script src="vendor/layout-base.js"></script>
+<script src="vendor/cose-base.js"></script>
+<script src="vendor/cytoscape-fcose.js"></script>
+<script>document.write('<script src="studio.js' + location.search + '"><\/script>');</script>
+</body>
+</html>

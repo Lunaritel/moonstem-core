@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moonstem"
+version = "0.1.0"
+description = "A self-organising memory network for AI agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []          # the core needs nothing beyond Python itself
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.3,<3"]          # connecting to Claude / OpenCode: pip install -e ".[mcp]"
+studio = ["pywebview>=5"]      # the Moonstem Studio window: pip install -e ".[studio]"
+
+[project.scripts]
+moonstem = "moonstem.cli:main"
+
+[tool.setuptools]
+packages = ["moonstem", "moonstem.studio"]
+
+[tool.setuptools.package-data]
+"moonstem" = ["opencode_plugin.js"]
+"moonstem.studio" = ["web/*", "web/vendor/*", "web/vendor/fonts/*"]

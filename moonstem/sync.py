@@ -1,0 +1,486 @@
+"""Sync: keep one Moonstem memory identical on several computers through a private git repo.
+
+How it works, in short
+  * Every computer remembers a "base": the memory as it was at its last successful sync.
+  * To sync, this computer downloads GitHub's copy ("remote"), reads its own memory ("local"),
+    and merges the three (base, local, remote) note by note:
+      - changed on one side only      -> take that change (a deletion counts as a change)
+      - added on one side             -> keep it
+      - edited here, deleted there    -> keep the edit (never lose writing)
+      - edited on both sides          -> the most recently edited version wins
+  * The merged memory is written into this computer's database and pushed back to GitHub.
+  * Before this computer's memory is changed, a safety backup is written to the backups folder.
+
+Where things live (next to the database, in ~/.moonstem):
+  sync/              a git clone of the data branch (one file: moonstem-backup.json)
+  sync-base.json     the base
+  sync-state.json    when it last ran, the last error, the repo address
+  sync.lock          stops two syncs running at once
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import backup as _backup
+from . import db as _db
+
+FILE = "moonstem-backup.json"
+BRANCH = "data-backup"
+COUNTERS = ("hits", "accessed")        # change on every recall: not real edits
+AUTO_EVERY = 3300                      # seconds between automatic syncs (a bit under an hour)
+FULL_PUSH_EVERY = 86400                # counters-only changes are pushed at most once a day
+LOCK_STALE = 600
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+class SyncError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- locations
+
+def home(h: Path | None = None) -> Path:
+    return Path(h) if h else _db.default_path().parent
+
+
+def sync_dir(h: Path | None = None) -> Path:
+    return Path(os.environ.get("MOONSTEM_SYNC_DIR") or home(h) / "sync")
+
+
+def configured(h: Path | None = None) -> bool:
+    return (sync_dir(h) / ".git").exists()
+
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def state(h: Path | None = None) -> dict:
+    return _read_json(home(h) / "sync-state.json", {}) or {}
+
+
+def _save_state(h: Path | None, **changes) -> None:
+    s = state(h)
+    s.update(changes)
+    _write_json(home(h) / "sync-state.json", s)
+
+
+# ---------------------------------------------------------------- git
+
+def _git(args: list[str], cwd: Path | None = None, *, check: bool = True, timeout: int = 120,
+         anonymous: bool = False) -> subprocess.CompletedProcess:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    cmd = ["git"] + (["-c", "credential.helper="] if anonymous else []) + args
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=env, creationflags=NO_WINDOW)
+    except FileNotFoundError:
+        raise SyncError("git is not installed (or not on PATH); sync needs it")
+    except subprocess.TimeoutExpired:
+        raise SyncError(f"git {args[0]} took too long (network down?)")
+    if check and r.returncode != 0:
+        raise SyncError(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[:300]}")
+    return r
+
+
+def _is_public(url: str) -> bool:
+    """True if anyone can read this repo without logging in (so it must not hold personal notes)."""
+    r = _git(["ls-remote", "--exit-code", url, "HEAD"], check=False, timeout=30, anonymous=True)
+    return r.returncode == 0
+
+
+def _check_private(url: str) -> None:
+    if url.startswith(("http://", "https://")) and _is_public(url):
+        raise SyncError(f"{url} is PUBLIC: anyone could read your memory. Make the repo private first "
+                        "(GitHub > Settings > Danger zone > Change visibility).")
+
+
+# ---------------------------------------------------------------- the merge
+
+def _newer(a: dict, b: dict) -> dict:
+    """The more recently edited of two versions of the same note (ties broken the same way on every computer)."""
+    key = lambda n: (n.get("updated", 0), n.get("version", 0), json.dumps(n, sort_keys=True))
+    return a if key(a) >= key(b) else b
+
+
+def _three_way(base: dict, local: dict, remote: dict, same, pick_both) -> dict:
+    """Merge three {key: row} maps (see the module notes for the rules)."""
+    out = {}
+    for k in set(base) | set(local) | set(remote):
+        b, l, r = base.get(k), local.get(k), remote.get(k)
+        if l is not None and r is not None:
+            if same(l, r):
+                pick = pick_both(l, r)
+            elif b is not None and same(l, b):
+                pick = r                                    # only the other computer changed it
+            elif b is not None and same(r, b):
+                pick = l                                    # only this one did
+            else:
+                pick = pick_both(l, r)                      # both changed it
+        elif l is not None:
+            pick = l if (b is None or not same(l, b)) else None   # (deleted there) untouched here: gone
+        elif r is not None:
+            pick = r if (b is None or not same(r, b)) else None
+        else:
+            pick = None
+        if pick is not None:
+            out[k] = pick
+    return out
+
+
+def _without(row: dict, skip) -> dict:
+    return {k: v for k, v in row.items() if k not in skip}
+
+
+def _node_same(a: dict, b: dict) -> bool:
+    return _without(a, COUNTERS) == _without(b, COUNTERS)
+
+
+def _node_pick(a: dict, b: dict) -> dict:
+    won = dict(_newer(a, b) if not _node_same(a, b) else a)
+    for c in COUNTERS:
+        won[c] = max(a.get(c, 0), b.get(c, 0))
+    return won
+
+
+def _assoc_same(a: dict, b: dict) -> bool:
+    return (a["strength"], a["uses"]) == (b["strength"], b["uses"])
+
+
+def merge(base: dict | None, local: dict, remote: dict | None) -> dict:
+    """Merge two snapshots (backup.export format), given their common ancestor. Pure: touches nothing."""
+    base = base or {}
+    remote = remote or {}
+    ident = lambda a, b: a
+    by = lambda d, table, *keys: {tuple(r[k] for k in keys) if len(keys) > 1 else r[keys[0]]: r
+                                  for r in d.get(table, [])}
+    sets = {}
+    for table, keys, same, pick in (
+            ("universes", ("name",), lambda a, b: a == b, ident),
+            ("spaces", ("universe", "name"), lambda a, b: a == b, ident),
+            ("nodes", ("id",), _node_same, _node_pick),
+            ("edges", ("src", "dst", "rel"), lambda a, b: a == b, ident),
+            ("associations", ("a", "b"), _assoc_same, lambda a, b: a if a["updated"] >= b["updated"] else b)):
+        sets[table] = _three_way(by(base, table, *keys), by(local, table, *keys), by(remote, table, *keys), same, pick)
+
+    nodes, spaces, universes = sets["nodes"], sets["spaces"], sets["universes"]
+    for side in (local, remote):                                # recall counters: keep the larger from either side
+        for other in side.get("nodes", []):
+            n = nodes.get(other["id"])
+            if n is not None:
+                nodes[other["id"]] = {**n, **{c: max(n.get(c, 0), other.get(c, 0)) for c in COUNTERS}}
+    pool = {"universes": {}, "spaces": {}}
+    for d in (remote, base, local):
+        for table, keys in (("universes", ("name",)), ("spaces", ("universe", "name"))):
+            for r in d.get(table, []):
+                pool[table][tuple(r[k] for k in keys) if len(keys) > 1 else r[keys[0]]] = r
+    for n in nodes.values():
+        if n["universe"] not in universes and n["universe"] in pool["universes"]:
+            universes[n["universe"]] = pool["universes"][n["universe"]]
+        if n["space"] and (n["universe"], n["space"]) not in spaces and (n["universe"], n["space"]) in pool["spaces"]:
+            spaces[(n["universe"], n["space"])] = pool["spaces"][(n["universe"], n["space"])]
+    spaces = {k: v for k, v in spaces.items() if v["universe"] in universes}
+
+    edges = {k: v for k, v in sets["edges"].items() if k[0] in nodes and k[1] in nodes}
+    assoc = {k: v for k, v in sets["associations"].items() if k[0] in nodes and k[1] in nodes}
+
+    named, seen = [], set()
+    for c in list(local.get("named_clusters", [])) + list(remote.get("named_clusters", [])):
+        ident_key = (c["universe"], c["level"], c["name"])
+        if ident_key not in seen:
+            seen.add(ident_key)
+            named.append({**c, "members": [m for m in c["members"] if m in nodes]})
+    named.sort(key=lambda c: (c["universe"], c["level"], c["name"]))
+
+    return {
+        "format": _backup.FORMAT, "format_version": _backup.FORMAT_VERSION,
+        "schema_version": local["schema_version"], "created": time.time(),
+        "universes": sorted(universes.values(), key=lambda r: r["name"]),
+        "spaces": sorted(spaces.values(), key=lambda r: (r["universe"], r["name"])),
+        "nodes": sorted(nodes.values(), key=lambda r: (r["created"], r["id"])),
+        "edges": sorted(edges.values(), key=lambda r: (r["src"], r["dst"], r["rel"])),
+        "associations": sorted(assoc.values(), key=lambda r: (r["a"], r["b"])),
+        "named_clusters": named,
+    }
+
+
+def _view(d: dict, loose: bool) -> str:
+    """A comparable fingerprint. loose=True ignores recall counters and learned-link strengths."""
+    nodes = sorted(({k: v for k, v in n.items() if not (loose and k in COUNTERS)} for n in d["nodes"]),
+                   key=lambda n: n["id"])
+    edges = sorted(d["edges"], key=lambda e: (e["src"], e["dst"], e["rel"]))
+    names = sorted(json.dumps({**c, "members": sorted(c["members"])}, sort_keys=True)
+                   for c in d.get("named_clusters", []))
+    assoc = [] if loose else sorted(d["associations"], key=lambda a: (a["a"], a["b"]))
+    return json.dumps([sorted(d["universes"], key=lambda r: r["name"]),
+                       sorted(d["spaces"], key=lambda r: (r["universe"], r["name"])),
+                       nodes, edges, assoc, names], sort_keys=True)
+
+
+def same_data(a: dict, b: dict, loose: bool = True) -> bool:
+    return _view(a, loose) == _view(b, loose)
+
+
+def _counts(old: dict, new: dict) -> dict:
+    o = {n["id"]: n for n in old["nodes"]}
+    n_ = {n["id"]: n for n in new["nodes"]}
+    return {"added": len(n_.keys() - o.keys()), "removed": len(o.keys() - n_.keys()),
+            "changed": sum(1 for i in o.keys() & n_.keys() if not _node_same(o[i], n_[i]))}
+
+
+# ---------------------------------------------------------------- applying a merge to the live database
+
+def apply(vault, merged: dict, local: dict) -> None:
+    """Make the database equal to merged (inside one transaction), then rebuild the derived data."""
+    conn = vault.db
+    ids = {n["id"] for n in merged["nodes"]}
+    edge_keys = {(e["src"], e["dst"], e["rel"]) for e in merged["edges"]}
+    assoc_keys = {(a["a"], a["b"]) for a in merged["associations"]}
+    with conn:
+        for n in local["nodes"]:
+            if n["id"] not in ids:
+                conn.execute("DELETE FROM nodes WHERE id = ?", (n["id"],))      # links etc. go with it
+        for e in local["edges"]:
+            if (e["src"], e["dst"], e["rel"]) not in edge_keys:
+                conn.execute("DELETE FROM edges WHERE src = ? AND dst = ? AND rel = ?", (e["src"], e["dst"], e["rel"]))
+        for a in local["associations"]:
+            if (a["a"], a["b"]) not in assoc_keys:
+                conn.execute("DELETE FROM associations WHERE a = ? AND b = ?", (a["a"], a["b"]))
+
+        def upsert(table, row, keys):
+            where = " AND ".join(f"{k} = ?" for k in keys)
+            if conn.execute(f"SELECT 1 FROM {table} WHERE {where}", [row[k] for k in keys]).fetchone():
+                rest = [c for c in row if c not in keys]
+                if rest:
+                    conn.execute(f"UPDATE {table} SET {', '.join(c + ' = ?' for c in rest)} WHERE {where}",
+                                 [row[c] for c in rest] + [row[k] for k in keys])
+            else:
+                cols = list(row)
+                conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                             [row[c] for c in cols])
+
+        for r in merged["universes"]:
+            upsert("universes", r, ("name",))
+        for r in merged["spaces"]:
+            upsert("spaces", r, ("universe", "name"))
+        for r in merged["nodes"]:
+            upsert("nodes", r, ("id",))
+        for r in merged["edges"]:
+            upsert("edges", r, ("src", "dst", "rel"))
+        for r in merged["associations"]:
+            upsert("associations", r, ("a", "b"))
+    vault.refresh_embeddings()
+    vault.consolidate()
+    _backup._reapply_cluster_names(vault, merged.get("named_clusters", []))
+    sim = getattr(vault, "sim", None)
+    if sim is not None and hasattr(sim, "invalidate"):
+        sim.invalidate()
+
+
+# ---------------------------------------------------------------- setup and run
+
+def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dict:
+    """Connect this computer to the repo: make the sync folder and download the data branch if it exists."""
+    if configured(h):
+        raise SyncError(f"already set up ({sync_dir(h)}). Delete that folder and sync-state.json to start over.")
+    if not allow_public:
+        _check_private(url)
+    d = sync_dir(h)
+    d.mkdir(parents=True, exist_ok=True)
+    _git(["init", "-b", BRANCH], d)
+    _git(["remote", "add", "origin", url], d)
+    _git(["config", "user.name", "Moonstem sync"], d)             # a generic identity: no personal details
+    _git(["config", "user.email", "sync@moonstem.local"], d)
+    found = _git(["fetch", "origin", BRANCH], d, check=False).returncode == 0
+    if found:
+        _git(["reset", "--hard", "FETCH_HEAD"], d)
+    _save_state(h, url=url, branch=BRANCH, set_up=time.time())
+    return {"url": url, "remote_has_data": found, "folder": str(d)}
+
+
+class _Lock:
+    def __init__(self, h):
+        self.path = home(h) / "sync.lock"
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > LOCK_STALE:
+                        self.path.unlink()                    # left behind by a crashed sync
+                        continue
+                except OSError:
+                    pass
+                raise SyncError("another sync is already running")
+        raise SyncError("another sync is already running")
+
+    def __exit__(self, *exc):
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def run(vault, *, dry_run: bool = False, h: Path | None = None) -> dict:
+    """One full sync: download, merge, update this computer, upload. Returns a summary."""
+    if not configured(h):
+        raise SyncError("sync isn't set up: run  python -m moonstem sync setup <repo-url>")
+    d = sync_dir(h)
+    url = state(h).get("url", "")
+    try:
+        with _Lock(h):
+            _check_private(_git(["remote", "get-url", "origin"], d).stdout.strip())
+            for attempt in range(3):
+                found = _git(["fetch", "origin", BRANCH], d, check=False).returncode == 0
+                remote = None
+                if found:
+                    _git(["reset", "--hard", "FETCH_HEAD"], d)
+                    remote = _read_json(d / FILE)
+                    if remote is not None and remote.get("format") != _backup.FORMAT:
+                        raise SyncError(f"{FILE} on GitHub isn't a Moonstem backup")
+                    if remote is not None and remote.get("schema_version") != _db.SCHEMA_VERSION:
+                        raise SyncError(f"GitHub's copy is schema v{remote.get('schema_version')} but this computer is "
+                                        f"v{_db.SCHEMA_VERSION}: update Moonstem on the older computer first")
+                base = _read_json(home(h) / "sync-base.json")
+                local = _backup.export(vault)
+                merged = merge(base, local, remote)
+                pull = _counts(local, merged)
+                push = _counts(remote, merged) if remote else _counts({"nodes": []}, merged)
+                result = {"pulled": pull, "pushed": push, "dry_run": dry_run}
+                if dry_run:
+                    return result
+
+                if not same_data(merged, local):
+                    safety = _backup.backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_presync.json"
+                    _backup.write(vault, safety)
+                    _backup.prune()
+                    apply(vault, merged, local)
+                    result["safety_backup"] = str(safety)
+
+                st = state(h)
+                due = time.time() - st.get("last_push", 0) > FULL_PUSH_EVERY and not same_data(merged, remote or merged, loose=False)
+                if remote is None or not same_data(merged, remote) or due:
+                    merged["created"] = time.time()
+                    _write_json(d / FILE, merged)
+                    _git(["add", FILE], d)
+                    _git(["commit", "-m", f"Sync from {platform.node() or 'a computer'}"], d)
+                    if _git(["push", "origin", BRANCH], d, check=False).returncode != 0:
+                        _git(["reset", "--hard", "HEAD~1"], d)           # someone pushed first: merge again
+                        continue
+                    _save_state(h, last_push=time.time())
+                    result["pushed_now"] = True
+                _write_json(home(h) / "sync-base.json", merged)
+                _save_state(h, last_run=time.time(), last_error=None, last_result=result)
+                return result
+            raise SyncError("GitHub kept changing while syncing; try again")
+    except SyncError as e:
+        if not dry_run:
+            _save_state(h, last_attempt=time.time(), last_error=str(e))
+        raise
+
+
+def auto(h: Path | None = None) -> str:
+    """Background entry point: sync if set up and not done within the last ~hour. Never raises."""
+    if not configured(h):
+        return "not set up"
+    if time.time() - max(state(h).get("last_run", 0), state(h).get("last_attempt", 0)) < AUTO_EVERY:
+        return "recent"
+    return _run_with_new_vault(h)
+
+
+def _run_with_new_vault(h) -> str:
+    from .vault import Vault
+    try:
+        with Vault(seed=False) as v:
+            r = run(v, h=h)
+        return f"ok: pulled {r['pulled']}, pushed {r['pushed']}"
+    except Exception as e:                                      # background: record, never crash
+        _save_state(h, last_attempt=time.time(), last_error=str(e))
+        return f"error: {e}"
+
+
+def spawn_background(mode: str = "auto") -> None:
+    """Start 'moonstem sync auto|run' as a detached process (used by the background service)."""
+    if not configured():
+        return
+    exe = Path(sys.executable)
+    quiet = exe.with_name("pythonw.exe") if os.name == "nt" and exe.with_name("pythonw.exe").exists() else exe
+    env = dict(os.environ)
+    root = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+              cwd=str(home()), env=env)
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200 | NO_WINDOW
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([str(quiet), "-m", "moonstem", "sync", mode], **kw)
+
+
+# ---------------------------------------------------------------- command line
+
+def _ago(t) -> str:
+    if not t:
+        return "never"
+    s = int(time.time() - t)
+    return f"{s // 60} min ago" if s < 3600 else f"{s // 3600} h ago" if s < 86400 else f"{s // 86400} d ago"
+
+
+def main(argv: list[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    from .vault import Vault
+    action = argv[0] if argv else "status"
+    try:
+        if action == "setup":
+            if len(argv) < 2:
+                print("usage: python -m moonstem sync setup <repo-url> [--allow-public]")
+                return 2
+            r = setup(argv[1], allow_public=("--allow-public" in argv))
+            print(f"✓ connected to {r['url']}" + ("" if r["remote_has_data"] else " (no data there yet)"))
+            print("  now run:  python -m moonstem sync run")
+            return 0
+        if action == "auto":
+            print(auto())
+            return 0
+        if action in ("run", "status"):
+            with Vault(seed=False) as v:
+                r = run(v, dry_run=(action == "status"))
+            p, q = r["pulled"], r["pushed"]
+            if action == "status":
+                s = state()
+                print(f"repo: {s.get('url', '?')}\nlast sync: {_ago(s.get('last_run'))}" +
+                      (f"\nlast error: {s['last_error']}" if s.get("last_error") else ""))
+                print(f"would download: {p['added']} new, {p['changed']} changed, {p['removed']} removed")
+                print(f"would upload:   {q['added']} new, {q['changed']} changed, {q['removed']} removed")
+            else:
+                print(f"✓ synced. downloaded {p['added']} new, {p['changed']} changed, {p['removed']} removed; "
+                      f"uploaded {q['added']} new, {q['changed']} changed, {q['removed']} removed")
+                if r.get("safety_backup"):
+                    print(f"  (safety backup of your previous memory: {r['safety_backup']})")
+            return 0
+    except SyncError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print("usage: python -m moonstem sync setup <repo-url> | run | status | auto")
+    return 2

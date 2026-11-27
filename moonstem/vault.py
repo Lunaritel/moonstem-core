@@ -1,0 +1,882 @@
+"""The Vault: the public API for storing, linking, searching and undoing memories.
+
+Phase 1: universes and spaces, nodes, typed and weighted edges, keyword search, history and
+undo, and the universe wall.
+Phase 2: smart linking. That covers auto-links by similarity, [[wikilinks]] and stubs, #hashtags,
+duplicate warnings, merge, batched undo, and a history limit.
+Phase 3: clusters. See clusters.py and consolidate() / clusters() / cluster().
+Phase 4: recall. See recall.py and recall() / context().
+
+How changes are recorded
+------------------------
+Every public action (remember, update, merge...) runs as one *batch*. Inside it, the work is
+done by a few primitive steps (_p_create, _p_update, _p_delete, _p_link, _p_unlink). Each one
+logs what is needed to reverse it. undo() reverses a whole batch, newest step first, so
+"save a note + create 2 stubs + add 5 links" undoes as one action.
+"""
+from __future__ import annotations
+
+import json
+import time
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterable
+
+from . import clusters as _clusters
+from . import db as _db
+from . import recall as _recall
+from . import semantic as _semantic
+from .models import Edge, Hit, Node
+from .guard import find_secret
+from .similarity import Similarity
+from .text import auto_summary, fts_query, hashtags, normalize_keywords, normalize_name, normalize_tags, wikilinks
+
+DEFAULT_SPACES = {
+    "school": "Classes, subjects, assignments, tests",
+    "hobbies": "Things you do for fun: books, games, music, sports",
+    "habits": "Routines, preferences, how you work and live",
+    "projects": "Things you are building or working toward",
+    "writing": "Real-life facts about your writing (ideas, deadlines). Lore goes in a fiction universe.",
+}
+EDITABLE = {"title", "summary", "body", "tags", "kind", "space", "importance", "source", "keywords"}
+TEXT_FIELDS = {"title", "summary", "body", "tags", "keywords"}
+
+AUTO_LINK_MIN = 0.20     # similarity needed for an automatic 'related' link
+AUTO_LINK_MAX = 5        # at most this many auto-links per note
+NEAR_DUPLICATE = 0.85    # similarity at which the AI is warned "this looks like a duplicate"
+MAX_VERSIONS = 20        # history kept per note (in actions); older entries are dropped
+WIKILINK_WEIGHT = 0.8
+
+
+class MoonstemError(Exception):
+    """Base error. Messages are written to be shown to the AI, so they say how to fix it."""
+
+
+class NotFound(MoonstemError):
+    pass
+
+
+class WallError(MoonstemError):
+    """Raised when something would cross between universes without explicit permission."""
+
+
+class SecretError(MoonstemError):
+    """Raised when text looks like a password, key or card number. Those never get stored."""
+
+
+def _check_secrets(*texts) -> None:
+    for t in texts:
+        kind = find_secret(t if isinstance(t, str) else " ".join(t or []))
+        if kind:
+            raise SecretError(f"Not saved: this looks like it contains {kind}. Moonstem never stores secrets "
+                              f"(the memory file isn't encrypted). Save the note without the secret itself.")
+
+
+class Vault:
+    def __init__(self, path: str | Path | None = None, *, seed: bool = True, readonly: bool = False,
+                 lite: bool = False):
+        path = path or _db.default_path()
+        self.path = path
+        self.readonly = readonly
+        self.lite = lite          # hook mode: meaning search without numpy, on a short list only
+        self.db = _db.connect(path, readonly=readonly)
+        self.session = os.urandom(4).hex()   # tags this process's changes, for session-scoped undo
+        self.sim = Similarity(self.db)
+        self.recaller = _recall.Recaller(self)
+        self._batch: int | None = None
+        self._touched: set[str] = set()
+        self._defer_consolidate = False       # remember_many re-sorts sections once, at the end
+        if seed and not readonly and not self.db.execute("SELECT 1 FROM universes").fetchone():
+            self.create_universe("real", kind="real", description="Your actual life")
+            for name, desc in DEFAULT_SPACES.items():
+                self.create_space("real", name, desc)
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "Vault":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ============================================================ universes & spaces
+    def create_universe(self, name: str, kind: str = "fiction", description: str = "") -> str:
+        name = normalize_name(name)
+        if kind not in ("real", "fiction"):
+            raise MoonstemError("kind must be 'real' or 'fiction'")
+        if self.db.execute("SELECT 1 FROM universes WHERE name = ?", (name,)).fetchone():
+            raise MoonstemError(f"universe '{name}' already exists")
+        with self.db:
+            self.db.execute("INSERT INTO universes(name, kind, description, created) VALUES (?,?,?,?)",
+                            (name, kind, description, time.time()))
+        return name
+
+    def create_space(self, universe: str, name: str, description: str = "") -> str:
+        universe, name = self._universe(universe), normalize_name(name)
+        if self.db.execute("SELECT 1 FROM spaces WHERE universe = ? AND name = ?", (universe, name)).fetchone():
+            raise MoonstemError(f"space '{name}' already exists in '{universe}'")
+        with self.db:
+            self.db.execute("INSERT INTO spaces(universe, name, description, created) VALUES (?,?,?,?)",
+                            (universe, name, description, time.time()))
+        return name
+
+    def universes(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT u.*, (SELECT COUNT(*) FROM nodes n WHERE n.universe = u.name) AS nodes "
+            "FROM universes u ORDER BY u.kind = 'fiction', u.name").fetchall()
+        return [dict(r) for r in rows]
+
+    def spaces(self, universe: str | None = None) -> list[dict]:
+        sql = ("SELECT s.*, (SELECT COUNT(*) FROM nodes n WHERE n.universe = s.universe AND n.space = s.name)"
+               " AS nodes FROM spaces s")
+        args: tuple = ()
+        if universe:
+            sql += " WHERE s.universe = ?"
+            args = (self._universe(universe),)
+        return [dict(r) for r in self.db.execute(sql + " ORDER BY s.universe, s.name", args)]
+
+    def _universe(self, name: str) -> str:
+        name = normalize_name(name)
+        if not self.db.execute("SELECT 1 FROM universes WHERE name = ?", (name,)).fetchone():
+            known = ", ".join(r["name"] for r in self.db.execute("SELECT name FROM universes"))
+            raise NotFound(f"no universe '{name}'. Known: {known}. Create it with create_universe().")
+        return name
+
+    def _space(self, universe: str, space: str | None) -> str | None:
+        if space is None:
+            return None
+        space = normalize_name(space)
+        if not self.db.execute("SELECT 1 FROM spaces WHERE universe = ? AND name = ?", (universe, space)).fetchone():
+            known = ", ".join(r["name"] for r in self.db.execute(
+                "SELECT name FROM spaces WHERE universe = ?", (universe,))) or "(none)"
+            raise NotFound(f"no space '{space}' in universe '{universe}'. Known: {known}.")
+        return space
+
+    # ============================================================ nodes
+    def remember(self, title: str, body: str = "", *, universe: str = "real", space: str | None = None,
+                 kind: str = "note", summary: str = "", tags: Iterable[str] = (), source: str = "",
+                 importance: float = 0.5, keywords: Iterable[str] = ()) -> Node:
+        """Store a new node and wire it into the network.
+
+        - #hashtags in the body are added to the tags.
+        - [[Wiki links]] become 'mentions' links. Unknown titles become stubs, to fill in later.
+        - The note is auto-linked to its most similar notes in the same universe.
+        - If a stub with this title exists, it is filled in rather than duplicated.
+        - The returned node's .warnings lists same-title notes and near-duplicates. The AI
+          decides whether to merge() them or keep them separate.
+        """
+        title = title.strip()
+        if not title:
+            raise MoonstemError("title is required")
+        _check_secrets(title, summary, body, list(tags), list(keywords))
+        universe = self._universe(universe)
+        fields = {
+            "space": self._space(universe, space),
+            "kind": kind.strip().lower() or "note",
+            "title": title,
+            "summary": summary.strip() or auto_summary(body or title),
+            "body": body,
+            "tags": normalize_tags([*tags, *hashtags(body)]),
+            "source": source,
+            "importance": _clamp(importance),
+            "keywords": normalize_keywords(keywords),
+        }
+        with self._op():
+            stub = self.db.execute("SELECT id FROM nodes WHERE universe = ? AND kind = 'stub' AND title = ? "
+                                   "COLLATE NOCASE LIMIT 1", (universe, title)).fetchone()
+            if stub:
+                nid = stub["id"]
+                self._p_update(nid, fields)
+            else:
+                nid = self._p_create(universe=universe, **fields)
+            warnings = self._same_title(nid)
+            self._sync_wikilinks(nid)
+            warnings += self._relink(nid, exclude={w["id"] for w in warnings})
+        self._maybe_consolidate(universe)
+        node = self._node(nid)
+        node.warnings = warnings
+        return node
+
+    def remember_many(self, items: list[dict], *, source: str = "") -> list[dict]:
+        """Save many notes as ONE action: one transaction, one undo step, sections re-sorted once.
+
+        Each item takes remember()'s fields (title, body, universe, space, kind, summary, tags,
+        importance, keywords). Items that can't be saved (no title, a secret, an unknown space) are
+        checked first and reported, so one bad item never sinks the rest. Returns, in order,
+        {"node": Node} or {"error": "...", "title": ...} per item.
+        """
+        fields = ("body", "universe", "space", "kind", "summary", "tags", "importance", "keywords")
+        out: list[dict] = []
+        good: list[tuple[int, dict]] = []
+        for i, it in enumerate(items):
+            title = str(it.get("title") or "").strip()
+            try:
+                if not title:
+                    raise MoonstemError("title is required")
+                _check_secrets(title, it.get("summary", ""), it.get("body", ""),
+                               list(it.get("tags") or []), list(it.get("keywords") or []))
+                universe = self._universe(it.get("universe") or "real")
+                self._space(universe, it.get("space"))
+            except MoonstemError as e:
+                out.append({"error": str(e), "title": title})
+                continue
+            out.append({})
+            good.append((i, {k: it[k] for k in fields if it.get(k) is not None}))
+        universes = set()
+        self._defer_consolidate = True
+        try:
+            with self._op():
+                for i, kw in good:
+                    node = self.remember(str(items[i]["title"]).strip(), kw.pop("body", ""), source=source, **kw)
+                    self.sim.invalidate()             # so later notes in the batch can link to this one
+                    out[i] = {"node": node}
+                    universes.add(node.universe)
+        finally:
+            self._defer_consolidate = False
+        for u in universes:
+            self._maybe_consolidate(u)
+        return out
+
+    def get(self, node_id: str, *, touch: bool = True) -> Node:
+        """Fetch a full node. `touch` records the access (used later for ranking)."""
+        node = self._node(node_id)
+        if touch:
+            with self.db:
+                self.db.execute("UPDATE nodes SET hits = hits + 1, accessed = ? WHERE id = ?", (time.time(), node_id))
+            self.recaller.note_used(node_id)   # opened after a recall → learn which notes go together
+        return node
+
+    def update(self, node_id: str, **changes) -> Node:
+        """Edit fields of a node. Links are refreshed if the text changed. Undoable."""
+        bad = set(changes) - EDITABLE
+        if bad:
+            raise MoonstemError(f"cannot edit {sorted(bad)}; editable fields: {sorted(EDITABLE)}")
+        _check_secrets(*(changes.get(f) for f in ("title", "summary", "body", "tags", "keywords") if changes.get(f)))
+        before = self._row(node_id)
+        if "space" in changes:
+            changes["space"] = self._space(before["universe"], changes["space"])
+        if "importance" in changes:
+            changes["importance"] = _clamp(changes["importance"])
+        if "keywords" in changes:
+            changes["keywords"] = normalize_keywords(changes["keywords"])
+        if "tags" in changes or "body" in changes:
+            base = changes["tags"] if "tags" in changes else before["tags"].split()
+            changes["tags"] = normalize_tags([*base, *hashtags(changes.get("body", ""))])
+        if "body" in changes and "summary" not in changes and \
+                before["summary"] == auto_summary(before["body"] or before["title"]):
+            changes["summary"] = auto_summary(changes["body"] or before["title"])  # keep auto-summaries fresh
+        changes = {k: v for k, v in changes.items() if v != before[k]}
+        if not changes:
+            return Node.from_row(before)
+        warnings: list[dict] = []
+        with self._op():
+            self._p_update(node_id, changes)
+            if "title" in changes:
+                warnings += self._same_title(node_id)
+            if "body" in changes:
+                self._sync_wikilinks(node_id)
+            if changes.keys() & TEXT_FIELDS:
+                warnings += self._relink(node_id, exclude={w["id"] for w in warnings})
+        node = self._node(node_id)
+        node.warnings = warnings
+        return node
+
+    def forget(self, node_id: str) -> None:
+        """Delete a node and its links. Reversible with undo()."""
+        self._row(node_id)
+        with self._op():
+            self._p_delete(node_id)
+
+    def merge(self, keep_id: str, drop_id: str, *, title: str | None = None,
+              summary: str | None = None, body: str | None = None) -> Node:
+        """Fold `drop` into `keep`: links move over, tags combine, text joins, `drop` is deleted.
+
+        Pass title/summary/body to set the merged text yourself, instead of the automatic join.
+        One undo() restores both notes exactly.
+        """
+        if keep_id == drop_id:
+            raise MoonstemError("cannot merge a node with itself")
+        _check_secrets(title or "", summary or "", body or "")
+        keep, drop = self._row(keep_id), self._row(drop_id)
+        if keep["universe"] != drop["universe"]:
+            raise WallError("cannot merge notes from different universes")
+        with self._op():
+            for e in self.db.execute(f"SELECT {_cols(_db.EDGE_COLS)} FROM edges WHERE src = ? OR dst = ?",
+                                     (drop_id, drop_id)).fetchall():
+                self._p_unlink(e["src"], e["dst"], e["rel"])
+                src = keep_id if e["src"] == drop_id else e["src"]
+                dst = keep_id if e["dst"] == drop_id else e["dst"]
+                if src == dst:
+                    continue  # a link between the two merged notes would point at itself
+                prev = self._edge(src, dst, e["rel"])
+                self._p_link(src, dst, e["rel"], max(e["weight"], prev["weight"] if prev else 0),
+                             e["note"], prev["origin"] if prev else e["origin"])
+            joined = keep["body"]
+            if drop["body"] and drop["body"] not in joined:
+                joined = f"{joined}\n\n{drop['body']}" if joined else drop["body"]
+            changes = {
+                "title": title.strip() if title else keep["title"],
+                "body": body if body is not None else joined,
+                "summary": summary.strip() if summary else (keep["summary"] or drop["summary"]),
+                "tags": normalize_tags(keep["tags"].split() + drop["tags"].split()),
+                "keywords": normalize_keywords([keep["keywords"], drop["keywords"]]),
+                "importance": max(keep["importance"], drop["importance"]),
+                "hits": keep["hits"] + drop["hits"],
+                "space": keep["space"] or drop["space"],
+                "kind": drop["kind"] if keep["kind"] == "stub" else keep["kind"],
+            }
+            self._p_update(keep_id, changes)
+            self._p_delete(drop_id)
+            self._sync_wikilinks(keep_id)
+            self._relink(keep_id)
+        return self._node(keep_id)
+
+    def similar(self, node_id: str, limit: int = 10) -> list[dict]:
+        """Notes most similar to this one (same universe), with a 0..1 similarity score."""
+        scored = self.sim.similar_to(self._row(node_id), limit=max(limit, 20))[:limit]
+        titles = self._titles([i for i, _ in scored])
+        return [{"id": i, "title": titles.get(i), "similarity": s} for i, s in scored]
+
+    # ============================================================ edges
+    def link(self, src: str, dst: str, rel: str = "related", weight: float = 0.5, *,
+             note: str = "", cross_universe: bool = False) -> Edge:
+        """Connect src --rel--> dst deliberately. Linking the same pair and rel again updates it.
+
+        Links between universes are blocked unless cross_universe=True, e.g. a real-life book
+        'inspired_by' link into a fictional world. That's the wall: crossings are deliberate.
+        """
+        a, b = self._row(src), self._row(dst)
+        if src == dst:
+            raise MoonstemError("a node cannot link to itself")
+        if a["universe"] != b["universe"] and not cross_universe:
+            raise WallError(f"'{a['title']}' is in universe '{a['universe']}' but '{b['title']}' is in "
+                            f"'{b['universe']}'. Pass cross_universe=True if this crossing is intended.")
+        rel = _rel(rel)
+        with self._op():
+            # A deliberate link supersedes any automatic guess between the same two notes.
+            for e in self.db.execute("SELECT src, dst, rel FROM edges WHERE origin = 'auto' AND "
+                                     "((src = ? AND dst = ?) OR (src = ? AND dst = ?))", (src, dst, dst, src)).fetchall():
+                self._p_unlink(e["src"], e["dst"], e["rel"])
+            self._p_link(src, dst, rel, _clamp(weight), note, "manual")
+        return Edge.from_row(self._edge(src, dst, rel))
+
+    def unlink(self, src: str, dst: str, rel: str = "related") -> None:
+        rel = _rel(rel)
+        if not self._edge(src, dst, rel):
+            raise NotFound(f"no link {src} --{rel}--> {dst}")
+        with self._op():
+            self._p_unlink(src, dst, rel)
+
+    def neighbors(self, node_id: str, rel: str | None = None) -> list[dict]:
+        """Everything directly linked to a node, in both directions, strongest first."""
+        self._row(node_id)
+        sql = """
+            SELECT e.rel, e.weight, e.origin, 'out' AS dir, n.id, n.title, n.universe, n.kind
+              FROM edges e JOIN nodes n ON n.id = e.dst WHERE e.src = :id {f}
+            UNION ALL
+            SELECT e.rel, e.weight, e.origin, 'in'  AS dir, n.id, n.title, n.universe, n.kind
+              FROM edges e JOIN nodes n ON n.id = e.src WHERE e.dst = :id {f}
+            ORDER BY weight DESC"""
+        f = "AND e.rel = :rel" if rel else ""
+        return [dict(r) for r in self.db.execute(sql.format(f=f), {"id": node_id, "rel": rel and _rel(rel)})]
+
+    # ============================================================ search
+    def search(self, query: str, *, universe: str | None = "real", space: str | None = None,
+               kind: str | None = None, limit: int = 10) -> list[Hit]:
+        """Keyword search ranked by BM25. Stays inside one universe (default 'real').
+
+        Pass universe=None to search every universe at once (an explicit wall-crossing).
+        """
+        q = fts_query(query)
+        if not q:
+            return []
+        sql = ("SELECT n.*, bm25(nodes_fts, 6.0, 3.0, 1.0, 4.0, 4.0) AS rank FROM nodes_fts "
+               "JOIN nodes n ON n.rowid = nodes_fts.rowid WHERE nodes_fts MATCH ?")
+        args: list = [q]
+        if universe is not None:
+            universe = self._universe(universe)
+            sql += " AND n.universe = ?"
+            args.append(universe)
+            if space is not None:
+                sql += " AND n.space = ?"
+                args.append(self._space(universe, space))
+        if kind:
+            sql += " AND n.kind = ?"
+            args.append(kind.lower())
+        sql += " ORDER BY rank LIMIT ?"
+        args.append(limit)
+        rows = self.db.execute(sql, args).fetchall()
+        if not rows:
+            return []
+        # bm25() returns negative numbers where more negative = better. Flip and scale to 0..1.
+        best = -rows[0]["rank"] or 1.0
+        hits = []
+        for r in rows:
+            d = dict(r)
+            score = max(0.0, -d.pop("rank")) / best
+            hits.append(Hit(Node.from_row(d), score, ["keyword"]))
+        return hits
+
+    # ============================================================ recall (Phase 4)
+    def recall(self, query: str, *, universe: str = "real", k: int = 10, space: str | None = None,
+               hops: int = _recall.HOPS) -> list[Hit]:
+        """The full pipeline: route to clusters → keyword seeds → spread along links → rank.
+
+        Returns [] when nothing is relevant enough. That means the network doesn't know this yet.
+        Each hit's .why says how it was found: keyword, topic, or "via <note>".
+        """
+        return self.recaller.run(query, self._universe(universe), k=k, hops=hops,
+                                    space=self._space(self._universe(universe), space))["hits"]
+
+    def context(self, query: str, *, budget: int = 1500, universe: str = "real", k: int = 15,
+                space: str | None = None) -> str:
+        """Prompt-ready memory about `query` that never exceeds `budget` tokens (estimated).
+
+        The best notes come in full, the rest as summaries or titles, then a "More" list of ids
+        to open with get() if needed. Ask for a bigger budget for big tasks.
+        """
+        universe = self._universe(universe)
+        result = self.recaller.run(query, universe, k=k, space=self._space(universe, space))
+        return self.recaller.pack(result, budget, universe)
+
+    def reinforce(self, node_ids: list[str]) -> int:
+        """Tell Moonstem these notes were useful together; their learned tie gets a bit stronger."""
+        for nid in node_ids:
+            self._row(nid)
+        return self.recaller.reinforce(node_ids)
+
+    # ============================================================ history & undo
+    def history(self, node_id: str | None = None, limit: int = 20) -> list[dict]:
+        sql, args = "SELECT seq, batch, at, op, node_id, data FROM history", []
+        if node_id:
+            sql += " WHERE node_id = ?"
+            args.append(node_id)
+        rows = self.db.execute(sql + " ORDER BY seq DESC LIMIT ?", (*args, limit)).fetchall()
+        return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+
+    def undo(self, steps: int = 1, *, session_only: bool = False) -> list[str]:
+        """Reverse the most recent action(s). Each action is undone as a whole.
+
+        session_only=True (used by Claude's memory_undo) only reverses actions made by this
+        Vault's own session, and refuses if another session has changed the same notes since:
+        undoing underneath someone else's later edit would silently wipe it out.
+        """
+        done = []
+        for _ in range(steps):
+            if session_only:
+                batch = self.db.execute("SELECT MAX(batch) FROM history WHERE session = ?", (self.session,)).fetchone()[0]
+            else:
+                batch = self.db.execute("SELECT MAX(batch) FROM history").fetchone()[0]
+            if batch is None:
+                if session_only and not done:
+                    raise MoonstemError("nothing to undo from this session")
+                break
+            entries = self.db.execute("SELECT * FROM history WHERE batch = ? ORDER BY seq DESC", (batch,)).fetchall()
+            if session_only:
+                mine = _touched_ids(entries)
+                later = self.db.execute("SELECT * FROM history WHERE batch > ?", (batch,)).fetchall()
+                clash = mine & _touched_ids(later, deliberate_only=True)
+                if clash:
+                    names = sorted(self._titles(list(clash)).values()) or sorted(clash)
+                    raise MoonstemError(f"can't undo: {', '.join(names)} changed since (in another session). "
+                                        f"Use memory_update to fix it instead.")
+            with self.db:
+                for h in entries:
+                    self._reverse(h["op"], h["node_id"], json.loads(h["data"]))
+                self.db.execute("DELETE FROM history WHERE batch = ?", (batch,))
+                self.refresh_embeddings(_touched_ids(entries))
+            first = entries[-1]
+            extra = f" (+{len(entries) - 1} linked changes)" if len(entries) > 1 else ""
+            done.append(f"undid {first['op']} on {first['node_id']}{extra}")
+        self.sim.invalidate()
+        return done
+
+    # ============================================================ clusters (Phase 3)
+    def consolidate(self, universe: str | None = None) -> list[dict]:
+        """Re-sort the network into clusters, sub-clusters and bridges (one universe, or all)."""
+        names = [self._universe(universe)] if universe else [r["name"] for r in self.universes()]
+        out = []
+        for name in names:
+            result = _clusters.Clusterer(self).run(name)
+            result.pop("ids", None)
+            out.append(result)
+        return out
+
+    def clusters(self, universe: str = "real") -> list[dict]:
+        """The cluster tree of a universe: sections, with their sub-sections nested inside."""
+        universe = self._universe(universe)
+        rows = [self._cluster_dict(r) for r in self.db.execute(
+            "SELECT * FROM clusters WHERE universe = ? ORDER BY level, size DESC", (universe,))]
+        by_id = {r["id"]: {**r, "children": []} for r in rows}
+        roots = []
+        for r in rows:
+            node = by_id[r["id"]]
+            (by_id[r["parent"]]["children"] if r["parent"] in by_id else roots).append(node)
+        return roots
+
+    def cluster(self, cluster_id: str, limit: int = 25) -> dict:
+        """One cluster in detail: its signature, strongest members, bridges and sub-clusters."""
+        row = self.db.execute("SELECT * FROM clusters WHERE id = ?", (cluster_id,)).fetchone()
+        if not row:
+            raise NotFound(f"no cluster '{cluster_id}'. List them with clusters().")
+        info = self._cluster_dict(row)
+        info["members"] = [dict(r) for r in self.db.execute(
+            "SELECT n.id, n.title, n.space, m.strength, m.is_primary FROM memberships m "
+            "JOIN nodes n ON n.id = m.node_id WHERE m.cluster_id = ? "
+            "ORDER BY m.is_primary DESC, m.strength DESC LIMIT ?", (cluster_id, limit))]
+        info["bridges"] = self.bridges(cluster_id=cluster_id)
+        info["children"] = [self._cluster_dict(r) for r in self.db.execute(
+            "SELECT * FROM clusters WHERE parent = ? ORDER BY size DESC", (cluster_id,))]
+        parent = row["parent"] and self.db.execute("SELECT * FROM clusters WHERE id = ?", (row["parent"],)).fetchone()
+        info["parent"] = self._cluster_dict(parent) if parent else None
+        return info
+
+    def bridges(self, universe: str = "real", cluster_id: str | None = None, limit: int = 20) -> list[dict]:
+        """Notes that sit between sections: at least BRIDGE_MIN strong in 2+ clusters at the same level."""
+        where, args = "c.universe = :u", {"u": None}
+        if cluster_id:
+            where = ("c.parent IS (SELECT parent FROM clusters WHERE id = :cid) AND m.node_id IN "
+                     "(SELECT node_id FROM memberships WHERE cluster_id = :cid AND strength >= :min)")
+            args = {"cid": cluster_id}
+        else:
+            args = {"u": self._universe(universe)}
+        sql = f"""
+            SELECT n.id, n.title, c.level,
+                   GROUP_CONCAT(COALESCE(NULLIF(c.name, ''), c.auto_name), ' <-> ') AS spans,
+                   COUNT(*) AS clusters, MIN(m.strength) AS weakest
+              FROM memberships m JOIN clusters c ON c.id = m.cluster_id JOIN nodes n ON n.id = m.node_id
+             WHERE {where} AND m.strength >= :min
+             GROUP BY n.id, c.level HAVING COUNT(*) >= 2
+             ORDER BY weakest DESC LIMIT :lim"""
+        return [dict(r) for r in self.db.execute(sql, {**args, "min": _clusters.BRIDGE_MIN, "lim": limit})]
+
+    def node_clusters(self, node_id: str) -> list[dict]:
+        """Which clusters a note belongs to, at every level, strongest first."""
+        self._row(node_id)
+        return [{**self._cluster_dict(r), "strength": r["strength"], "primary": bool(r["is_primary"])}
+                for r in self.db.execute(
+                    "SELECT c.*, m.strength, m.is_primary FROM memberships m JOIN clusters c ON c.id = m.cluster_id "
+                    "WHERE m.node_id = ? ORDER BY c.level, m.is_primary DESC, m.strength DESC", (node_id,))]
+
+    def rename_cluster(self, cluster_id: str, name: str) -> dict:
+        """Give a cluster a proper name. It survives re-clustering. Pass '' to go back to the auto name."""
+        with self.db:
+            cur = self.db.execute("UPDATE clusters SET name = ? WHERE id = ?", (name.strip(), cluster_id))
+        if not cur.rowcount:
+            raise NotFound(f"no cluster '{cluster_id}'")
+        self.recaller.forget_cluster_cache()
+        return self._cluster_dict(self.db.execute("SELECT * FROM clusters WHERE id = ?", (cluster_id,)).fetchone())
+
+    def _maybe_consolidate(self, universe: str) -> None:
+        """Auto-consolidate once a universe has grown or shrunk by AUTO_EVERY notes."""
+        if self._defer_consolidate:
+            return
+        count = self.db.execute("SELECT COUNT(*) FROM nodes WHERE universe = ?", (universe,)).fetchone()[0]
+        if count < _clusters.MIN_NOTES:
+            return
+        meta = self.db.execute("SELECT value FROM meta WHERE key = ?", (f"consolidated:{universe}",)).fetchone()
+        last = json.loads(meta["value"])["notes"] if meta else None
+        if last is None or last < _clusters.MIN_NOTES or abs(count - last) >= _clusters.AUTO_EVERY:
+            _clusters.Clusterer(self).run(universe)
+
+    @staticmethod
+    def _cluster_dict(r) -> dict:
+        return {"id": r["id"], "name": r["name"] or r["auto_name"], "auto_name": r["auto_name"],
+                "level": r["level"], "size": r["size"], "parent": r["parent"],
+                "signature": json.loads(r["signature"]), "spaces": json.loads(r["spaces"])}
+
+    # ============================================================ info
+    def stats(self) -> dict:
+        one = lambda sql: self.db.execute(sql).fetchone()[0]  # noqa: E731
+        return {
+            "nodes": one("SELECT COUNT(*) FROM nodes"),
+            "stubs": one("SELECT COUNT(*) FROM nodes WHERE kind = 'stub'"),
+            "edges": one("SELECT COUNT(*) FROM edges"),
+            "edges_by_origin": {r[0]: r[1] for r in self.db.execute("SELECT origin, COUNT(*) FROM edges GROUP BY origin")},
+            "universes": {r["name"]: r["nodes"] for r in self.universes()},
+            "history_entries": one("SELECT COUNT(*) FROM history"),
+            "clusters": one("SELECT COUNT(*) FROM clusters"),
+            "learned_associations": one("SELECT COUNT(*) FROM associations"),
+        }
+
+    def size(self) -> dict:
+        """How much disk the memory uses, and how much is free space waiting to be reclaimed."""
+        page = self.db.execute("PRAGMA page_size").fetchone()[0]
+        total = self.db.execute("PRAGMA page_count").fetchone()[0] * page
+        free = self.db.execute("PRAGMA freelist_count").fetchone()[0] * page
+        return {"path": str(self.path), "bytes": total, "reclaimable_bytes": free}
+
+    def compact(self) -> dict:
+        """Give unused space back to the disk and fold the write-ahead log into the main file."""
+        before = self.size()["bytes"]
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.db.execute("VACUUM")
+        return {"before": before, "after": self.size()["bytes"]}
+
+    # ============================================================ smart linking (Phase 2)
+    def _same_title(self, nid: str) -> list[dict]:
+        row = self._row(nid)
+        others = self.db.execute(
+            "SELECT id, title, space, summary FROM nodes WHERE universe = ? AND title = ? COLLATE NOCASE "
+            "AND id <> ? AND kind <> 'stub'", (row["universe"], row["title"], nid)).fetchall()
+        return [{"type": "same_title", "id": o["id"], "title": o["title"], "space": o["space"],
+                 "summary": o["summary"],
+                 "message": f"Another note is also titled '{o['title']}'. If they are the same thing, "
+                            f"merge(keep_id, drop_id). If not, keep both (maybe rename one to tell them apart)."}
+                for o in others]
+
+    def _sync_wikilinks(self, nid: str) -> None:
+        """Make this note's 'mentions' links match the [[links]] in its body."""
+        row = self._row(nid)
+        current = {r["dst"] for r in self.db.execute(
+            "SELECT dst FROM edges WHERE src = ? AND origin = 'wikilink'", (nid,))}
+        wanted = set()
+        for title in wikilinks(row["body"]):
+            target = self.db.execute(
+                "SELECT id FROM nodes WHERE universe = ? AND title = ? COLLATE NOCASE "
+                "ORDER BY kind = 'stub', created LIMIT 1", (row["universe"], title)).fetchone()
+            if target and target["id"] == nid:
+                continue  # a note mentioning itself
+            tid = target["id"] if target else self._p_create(
+                universe=row["universe"], space=None, kind="stub", title=title, summary="", body="",
+                tags="", source=f"mentioned in {nid}", importance=0.3)
+            wanted.add(tid)
+            if tid not in current and not self._edge(nid, tid, "mentions"):
+                self._p_link(nid, tid, "mentions", WIKILINK_WEIGHT, "", "wikilink")
+        for dst in current - wanted:
+            self._p_unlink(nid, dst, "mentions")
+
+    def _relink(self, nid: str, exclude: set[str] = frozenset()) -> list[dict]:
+        """Recompute this note's automatic links. Returns near-duplicate warnings."""
+        row = self._row(nid)
+        if row["kind"] == "stub":
+            return []
+        scored = self.sim.similar_to(row)
+        deliberate = {r["other"] for r in self.db.execute(
+            "SELECT CASE WHEN src = :id THEN dst ELSE src END AS other FROM edges "
+            "WHERE (src = :id OR dst = :id) AND origin <> 'auto'", {"id": nid})}
+        wanted = {}
+        for oid, s in scored:
+            if len(wanted) >= AUTO_LINK_MAX or s < AUTO_LINK_MIN:
+                break
+            if oid not in deliberate:
+                wanted[oid] = round(min(1.0, s), 3)
+        for e in self.db.execute("SELECT src, dst, rel, weight FROM edges WHERE (src = ? OR dst = ?) "
+                                 "AND origin = 'auto'", (nid, nid)).fetchall():
+            other = e["dst"] if e["src"] == nid else e["src"]
+            if other in wanted and abs(wanted[other] - e["weight"]) < 0.02:
+                del wanted[other]          # already linked with about the right strength
+            else:
+                self._p_unlink(e["src"], e["dst"], e["rel"])
+        for oid, w in wanted.items():
+            self._p_link(nid, oid, "related", w, "", "auto")
+
+        dupes = []
+        for oid, s in scored:
+            if oid in exclude or s < AUTO_LINK_MIN:   # only plausibly similar notes get the content check
+                continue
+            s = max(s, self.sim.content_similarity(row, self._row(oid)))
+            if s >= NEAR_DUPLICATE:
+                dupes.append((oid, s))
+        titles = self._titles([oid for oid, _ in dupes])
+        return [{"type": "near_duplicate", "id": oid, "title": titles.get(oid), "similarity": s,
+                 "message": f"This note is {round(s * 100)}% similar to '{titles.get(oid)}'. If they are "
+                            f"the same thing, merge(keep_id, drop_id). Otherwise keep both."}
+                for oid, s in dupes]
+
+    # ============================================================ primitive, logged steps
+    @contextmanager
+    def _op(self):
+        """Run one public action as a single batch and transaction (all or nothing)."""
+        if self._batch is not None:   # already inside an action
+            yield
+            return
+        self._batch = self.db.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
+        self._touched = set()
+        try:
+            with self.db:
+                yield
+                self._prune(self._touched)
+                self.refresh_embeddings(self._touched)
+        finally:
+            self._batch = None
+            self.sim.invalidate()
+
+    def _p_create(self, *, universe: str, space, kind, title, summary, body, tags, source, importance,
+                  keywords: str = "") -> str:
+        nid, now = os.urandom(6).hex(), time.time()   # 12 random hex characters, like before
+        self.db.execute(
+            "INSERT INTO nodes(id, universe, space, kind, title, summary, body, tags, source, importance,"
+            " created, updated, accessed, keywords) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (nid, universe, space, kind, title, summary, body, tags, source, importance, now, now, now, keywords))
+        self._log("create", nid, {"title": title})
+        return nid
+
+    def _p_update(self, nid: str, changes: dict) -> None:
+        before = self._row(nid)
+        sets = ", ".join(f"{k} = ?" for k in changes)
+        self.db.execute(f"UPDATE nodes SET {sets}, updated = ?, version = version + 1 WHERE id = ?",
+                        (*changes.values(), time.time(), nid))
+        self._log("update", nid, {"before": dict(before)})
+
+    def _p_delete(self, nid: str) -> None:
+        row = self._row(nid)
+        edges = [dict(e) for e in self.db.execute(
+            f"SELECT {_cols(_db.EDGE_COLS)} FROM edges WHERE src = ? OR dst = ?", (nid, nid))]
+        self.db.execute("DELETE FROM nodes WHERE id = ?", (nid,))
+        self._log("delete", nid, {"node": dict(row), "edges": edges})
+
+    def _p_link(self, src: str, dst: str, rel: str, weight: float, note: str, origin: str) -> None:
+        prev = self._edge(src, dst, rel)
+        self.db.execute(
+            "INSERT INTO edges(src, dst, rel, weight, note, created, origin) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(src, dst, rel) DO UPDATE SET weight = excluded.weight, note = excluded.note, "
+            "origin = excluded.origin", (src, dst, rel, weight, note, time.time(), origin))
+        self._log("link", src, {"key": [src, dst, rel], "before": dict(prev) if prev else None, "origin": origin})
+
+    def _p_unlink(self, src: str, dst: str, rel: str) -> None:
+        row = self._edge(src, dst, rel)
+        self.db.execute("DELETE FROM edges WHERE src = ? AND dst = ? AND rel = ?", (src, dst, rel))
+        self._log("unlink", src, {"edge": dict(row)})
+
+    def _reverse(self, op: str, nid: str, data: dict) -> None:
+        if op == "create":
+            self.db.execute("DELETE FROM nodes WHERE id = ?", (nid,))
+        elif op == "update":
+            before = data["before"]
+            cols = [c for c in _db.NODE_COLS if c != "id"]
+            self.db.execute(f"UPDATE nodes SET {', '.join(c + ' = ?' for c in cols)} WHERE id = ?",
+                            (*(before.get(c, "") if c == "keywords" else before[c] for c in cols), nid))
+        elif op == "delete":
+            self._insert("nodes", data["node"])
+            for e in data["edges"]:
+                self._insert("edges", e)
+        elif op == "link":
+            src, dst, rel = data["key"]
+            self.db.execute("DELETE FROM edges WHERE src = ? AND dst = ? AND rel = ?", (src, dst, rel))
+            if data["before"]:
+                self._insert("edges", data["before"])
+        elif op == "unlink":
+            self._insert("edges", data["edge"])
+
+    def _log(self, op: str, node_id: str, data: dict) -> None:
+        self.db.execute("INSERT INTO history(at, op, node_id, data, batch, session) VALUES (?,?,?,?,?,?)",
+                        (time.time(), op, node_id, json.dumps(data), self._batch, self.session))
+        self._touched.add(node_id)
+
+    def _prune(self, node_ids: Iterable[str]) -> None:
+        """Keep only the last MAX_VERSIONS actions of history per note."""
+        for nid in node_ids:
+            self.db.execute(
+                "DELETE FROM history WHERE node_id = :id AND batch < (SELECT MIN(batch) FROM "
+                "(SELECT DISTINCT batch FROM history WHERE node_id = :id ORDER BY batch DESC LIMIT :n))",
+                {"id": nid, "n": MAX_VERSIONS})
+
+    # ============================================================ meaning vectors (Phase 6)
+    def refresh_embeddings(self, node_ids=None) -> int:
+        """(Re)compute meaning-vectors for these notes (default: all) whose text changed.
+
+        Derived data, like clusters: kept in sync automatically after every action and undo, never
+        part of the undo history. A fingerprint of the encoded text tells whether a vector is stale.
+        Returns how many vectors were (re)computed. Does nothing if meaning search isn't enabled.
+        """
+        emb = _semantic.get_embedder()
+        if emb is None or self.readonly:
+            return 0
+        cols = _cols(_db.NODE_COLS)
+        if node_ids is None:
+            rows = self.db.execute(f"SELECT {cols} FROM nodes").fetchall()
+        else:
+            ids = list(node_ids)
+            rows = []
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows += self.db.execute(f"SELECT {cols} FROM nodes WHERE id IN ({','.join('?' * len(chunk))})",
+                                        chunk).fetchall()
+        if not rows:
+            return 0
+        have = dict(self.db.execute("SELECT node_id, text_hash FROM embeddings"))
+        done = 0
+        for r in rows:
+            text = _semantic_text(r)
+            digest = _fingerprint(text)
+            if have.get(r["id"]) == digest:
+                continue
+            vec = emb.encode(text).astype(emb.np.float16).tobytes()   # float16: half the space, same ranking
+            self.db.execute("INSERT OR REPLACE INTO embeddings(node_id, model, text_hash, vec) VALUES (?,?,?,?)",
+                            (r["id"], _semantic.MODEL, digest, vec))
+            done += 1
+        return done
+
+    # ============================================================ small helpers
+    def _row(self, node_id: str):
+        row = self.db.execute(f"SELECT {_cols(_db.NODE_COLS)} FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if not row:
+            raise NotFound(f"no node with id '{node_id}'. Use search() to find ids.")
+        return row
+
+    def _node(self, node_id: str) -> Node:
+        return Node.from_row(self._row(node_id))
+
+    def _edge(self, src: str, dst: str, rel: str):
+        return self.db.execute(f"SELECT {_cols(_db.EDGE_COLS)} FROM edges WHERE src = ? AND dst = ? AND rel = ?",
+                               (src, dst, rel)).fetchone()
+
+    def _titles(self, ids: list[str]) -> dict[str, str]:
+        if not ids:
+            return {}
+        return {r["id"]: r["title"] for r in self.db.execute(
+            f"SELECT id, title FROM nodes WHERE id IN ({','.join('?' * len(ids))})", ids)}
+
+    def _insert(self, table: str, row: dict) -> None:
+        if table == "edges" and self.db.execute(
+                "SELECT COUNT(*) FROM nodes WHERE id IN (?, ?)", (row["src"], row["dst"])).fetchone()[0] < 2:
+            return  # the other end of this link no longer exists, so skip it
+        cols = list(row)
+        self.db.execute(f"INSERT OR IGNORE INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                        [row[c] for c in cols])
+
+
+def _semantic_text(row) -> str:
+    """The text a note's meaning-vector is computed from."""
+    parts = (row["title"], row["summary"], (row["body"] or "")[:2000], row["tags"], row["keywords"])
+    return "\n".join(p for p in parts if p)
+
+
+def _touched_ids(entries, deliberate_only: bool = False) -> set[str]:
+    """Every note id a set of history entries touched (the note itself, plus both ends of links).
+
+    deliberate_only skips automatic links: another session's note auto-linking to yours is a side
+    effect, not an edit of your note, so it shouldn't block you from undoing.
+    """
+    ids = set()
+    for h in entries:
+        data = json.loads(h["data"])
+        auto = data.get("origin") == "auto" or (h["op"] == "unlink" and data["edge"].get("origin") == "auto")
+        if deliberate_only and h["op"] in ("link", "unlink") and auto:
+            continue
+        ids.add(h["node_id"])
+        if h["op"] == "link":
+            ids.update(data["key"][:2])
+        elif h["op"] == "unlink":
+            ids.update((data["edge"]["src"], data["edge"]["dst"]))
+    return ids
+
+
+def _clamp(x: float) -> float:
+    return min(1.0, max(0.0, float(x)))
+
+
+def _rel(rel: str) -> str:
+    return normalize_name(rel).replace("-", "_") or "related"
+
+
+def _cols(cols: Iterable[str]) -> str:
+    return ", ".join(cols)
+
+
+def _fingerprint(text: str) -> str:
+    import hashlib   # loaded only when saving: the read-only hook never needs it
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
