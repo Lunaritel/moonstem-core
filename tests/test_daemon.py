@@ -49,6 +49,8 @@ class DaemonTest(unittest.TestCase):
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 p.kill()
+            if p.stderr:
+                p.stderr.close()         # a pipe left open is a ResourceWarning
         for _ in range(60):          # a copy started in the background by the fallback: wait until it's gone
             if daemon.status() is None and not daemon.state_file().exists():
                 break

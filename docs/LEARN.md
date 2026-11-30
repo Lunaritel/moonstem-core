@@ -681,3 +681,11 @@ Two syncs at once would trip over each other, so a **lock file** is created with
 already exists" (`O_EXCL`); whoever creates it first goes ahead. A lock left by a crash expires
 after 10 minutes. The sync runs as a separate process the background service launches, so the
 service itself stays read-only.
+
+## Health pass (Phase 7d)
+
+### Resource leaks and try/finally
+A socket (or file) is a resource the operating system hands out in limited numbers. If you open one and an error happens before you close it, it stays open until Python's garbage collector notices, and Python prints a `ResourceWarning`. `try/finally` runs the `finally` block whether the code succeeded or raised, so `conn.close()` there is guaranteed. (A `with` block does the same for things that support it.)
+
+### State lives in a process
+Each running program (process) has its own memory. The hook, the background service and the MCP server are separate processes, so "the last recall" saved in a variable in one is invisible to the others. Anything that must be shared has to go through a shared place: the database, or the shape of the request itself, like "these notes were opened in one call".

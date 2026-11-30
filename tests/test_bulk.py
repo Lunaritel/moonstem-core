@@ -99,6 +99,19 @@ class BulkToolsTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.m.memory_remember_many([{"title": f"n{i}"} for i in range(101)])
 
+    def _ties(self):
+        return self.m._vault.db.execute("SELECT COUNT(*) FROM associations").fetchone()[0]
+
+    def test_notes_opened_together_learn_a_tie_but_bulk_opens_do_not(self):
+        v = self.m._vault
+        ids = [v.remember(f"Topic {i}", f"unique body {i}").id for i in range(8)]
+        self.m.memory_get_many(ids[:1])                     # one note: nothing to tie
+        self.assertEqual(self._ties(), 0)
+        self.m.memory_get_many(ids[:2])                     # a small batch: used together
+        self.assertEqual(self._ties(), 1)
+        self.m.memory_get_many(ids)                         # eight at once is a bulk read, not a statement
+        self.assertEqual(self._ties(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

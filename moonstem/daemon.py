@@ -220,15 +220,16 @@ def _request(method: str, path: str, timeout: float = 0.5) -> dict | None:
     key = token()
     if not key:
         return None
+    conn = http.client.HTTPConnection("127.0.0.1", port(), timeout=timeout)
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port(), timeout=timeout)
         conn.request(method, path, body=b"" if method == "POST" else None, headers={HEADER: key})
         resp = conn.getresponse()
         data = resp.read()
-        conn.close()
         return json.loads(data or b"{}") if resp.status == 200 else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
+    finally:
+        conn.close()                  # always, or a timed-out request leaks its socket
 
 
 def status() -> dict | None:

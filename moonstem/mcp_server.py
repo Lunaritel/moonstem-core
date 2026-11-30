@@ -184,20 +184,32 @@ def memory_remember_many(notes: list[NoteIn]) -> dict:
     return out
 
 
+MAX_TOGETHER = 6      # opening up to this many notes in one call counts as "used together"
+
+
 @server.tool(annotations=READ)
 @friendly
 def memory_get_many(ids: list[str]) -> list[dict]:
     """Open several notes in full in ONE call (up to 50), e.g. the [id:...] pointers from memory_context."""
     v = vault()
-    out = []
+    out, opened = [], []
     for i in ids[:50]:
         try:
             n = v.get(i)
         except MoonstemError as e:
             out.append({"id": i, "error": str(e)})
             continue
+        opened.append(n.id)
         out.append({"id": n.id, "title": n.title, "universe": n.universe, "space": n.space, "kind": n.kind,
                     "summary": n.summary, "body": n.body, "tags": n.tags})
+    # Notes opened together on purpose were useful together. The auto-recall runs in another process,
+    # so the "last recall" check in Vault.get never sees it; this is the signal that survives. Small
+    # batches only: a bulk open of 50 isn't a statement that all of them belong together.
+    if 2 <= len(opened) <= MAX_TOGETHER:
+        try:
+            v.reinforce(opened)
+        except Exception:
+            pass                      # learning is a bonus: never fail the read over it
     return out
 
 
