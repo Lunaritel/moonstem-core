@@ -112,6 +112,17 @@ class BulkToolsTest(unittest.TestCase):
         self.m.memory_get_many(ids)                         # eight at once is a bulk read, not a statement
         self.assertEqual(self._ties(), 1)
 
+    def test_a_batch_after_a_recall_is_counted_once_and_duplicates_collapse(self):
+        v = self.m._vault
+        a = v.remember("Chords", "guitar chords I know").id
+        b = v.remember("Strings", "guitar strings I like").id
+        v.recall("guitar")                                   # a recall is open: get() alone would also tie
+        self.m.memory_get_many([a, b, a])                    # duplicate id collapses, tie counted once
+        row = v.db.execute("SELECT uses FROM associations").fetchone()
+        self.assertEqual(row[0], 1)
+        self.m.memory_get_many([a, a])                       # one distinct note: nothing to tie
+        self.assertEqual(self._ties(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,7 +101,7 @@ class DaemonTest(unittest.TestCase):
 
     def test_background_start_does_not_lock_the_callers_folder(self):
         from moonstem import daemon
-        project = Path(self.tmp.name) / "Deepseek"
+        project = Path(self.tmp.name) / "Project folder"
         project.mkdir()
         (project / "notes.txt").write_text("x", encoding="utf-8")
         daemon.token(create=True)                       # "installed", so it's allowed to start

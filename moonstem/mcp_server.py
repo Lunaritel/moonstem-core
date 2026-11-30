@@ -187,13 +187,16 @@ def memory_remember_many(notes: list[NoteIn]) -> dict:
 MAX_TOGETHER = 6      # opening up to this many notes in one call counts as "used together"
 
 
-@server.tool(annotations=READ)
+@server.tool(annotations=WRITE)    # not read-only: opening notes together strengthens their learned tie
 @friendly
 def memory_get_many(ids: list[str]) -> list[dict]:
     """Open several notes in full in ONE call (up to 50), e.g. the [id:...] pointers from memory_context."""
     v = vault()
+    ids = list(dict.fromkeys(ids[:50]))          # the same id twice is one note, not two
+    if 2 <= len(ids) <= MAX_TOGETHER:
+        v.recaller.last = None            # the explicit tie below covers this batch; don't count it twice
     out, opened = [], []
-    for i in ids[:50]:
+    for i in ids:
         try:
             n = v.get(i)
         except MoonstemError as e:
