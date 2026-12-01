@@ -30,6 +30,7 @@ from pathlib import Path
 
 from . import backup as _backup
 from . import db as _db
+from . import sessions as _sessions
 
 FILE = "moonstem-backup.json"
 BRANCH = "data-backup"
@@ -70,7 +71,7 @@ def _read_json(path: Path, default=None):
 def _write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.write_text(_backup.dumps(data), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -211,6 +212,10 @@ def merge(base: dict | None, local: dict, remote: dict | None) -> dict:
             named.append({**c, "members": [m for m in c["members"] if m in nodes]})
     named.sort(key=lambda c: (c["universe"], c["level"], c["name"]))
 
+    sessions, events = _sessions.merge_synced(
+        local.get("sessions", []), remote.get("sessions", []),
+        local.get("session_events", []), remote.get("session_events", []), nodes,
+        base_sessions=base.get("sessions"), base_events=base.get("session_events"))
     return {
         "format": _backup.FORMAT, "format_version": _backup.FORMAT_VERSION,
         "schema_version": local["schema_version"], "created": time.time(),
@@ -220,10 +225,12 @@ def merge(base: dict | None, local: dict, remote: dict | None) -> dict:
         "edges": sorted(edges.values(), key=lambda r: (r["src"], r["dst"], r["rel"])),
         "associations": sorted(assoc.values(), key=lambda r: (r["a"], r["b"])),
         "named_clusters": named,
+        "sessions": sessions,
+        "session_events": events,
     }
 
 
-def _view(d: dict, loose: bool) -> str:
+def _view(d: dict, loose: bool, with_sessions: bool = True) -> str:
     """A comparable fingerprint. loose=True ignores recall counters and learned-link strengths."""
     nodes = sorted(({k: v for k, v in n.items() if not (loose and k in COUNTERS)} for n in d["nodes"]),
                    key=lambda n: n["id"])
@@ -231,13 +238,29 @@ def _view(d: dict, loose: bool) -> str:
     names = sorted(json.dumps({**c, "members": sorted(c["members"])}, sort_keys=True)
                    for c in d.get("named_clusters", []))
     assoc = [] if loose else sorted(d["associations"], key=lambda a: (a["a"], a["b"]))
+    if not with_sessions:
+        sess, events = [], []
+    elif loose:     # ignore what changes with every recall: the 'ended' time and recall events
+        sess = sorted(json.dumps({k: v for k, v in s.items() if k != "ended"}, sort_keys=True)
+                      for s in d.get("sessions", []))
+        events = sorted(e for e in d.get("session_events", []) if e[2] != _sessions.RECALLED)
+    else:
+        sess = sorted(json.dumps(s, sort_keys=True) for s in d.get("sessions", []))
+        events = sorted(d.get("session_events", []))
     return json.dumps([sorted(d["universes"], key=lambda r: r["name"]),
                        sorted(d["spaces"], key=lambda r: (r["universe"], r["name"])),
-                       nodes, edges, assoc, names], sort_keys=True)
+                       nodes, edges, assoc, names, sess, events], sort_keys=True)
 
 
-def same_data(a: dict, b: dict, loose: bool = True) -> bool:
-    return _view(a, loose) == _view(b, loose)
+def same_data(a: dict, b: dict, loose: bool = True, with_sessions: bool = True) -> bool:
+    return _view(a, loose, with_sessions) == _view(b, loose, with_sessions)
+
+
+def sessions_differ(a: dict, b: dict) -> bool:
+    """Do two snapshots disagree about sessions or their events (exactly, counters and times included)?"""
+    key = lambda d: (sorted(json.dumps(x, sort_keys=True) for x in d.get("sessions", [])),
+                     sorted(d.get("session_events", [])))
+    return key(a) != key(b)
 
 
 def _counts(old: dict, new: dict) -> dict:
@@ -295,6 +318,7 @@ def apply(vault, merged: dict, local: dict, *, in_tx: bool = False) -> None:
             upsert("edges", r, ("src", "dst", "rel"))
         for r in merged["associations"]:
             upsert("associations", r, ("a", "b"))
+        write_sessions(conn, merged, local)
         if changed:                       # tell undo that sync touched these notes (it must not revert them)
             batch = conn.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
             now = time.time()
@@ -308,6 +332,30 @@ def apply(vault, merged: dict, local: dict, *, in_tx: bool = False) -> None:
     with conn:
         write()
     rebuild(vault, merged)
+
+
+def write_sessions(conn, merged: dict, local: dict) -> None:
+    """Make the sessions tables equal to the merge. Matched by sid: this computer's row numbers stay its own."""
+    live = {n["id"] for n in merged["nodes"]}                     # (a hand-made merge may keep rows of vanished notes)
+    want = {s["sid"] for s in merged.get("sessions", [])}
+    for s in local.get("sessions", []):
+        if s["sid"] not in want:
+            conn.execute("DELETE FROM sessions WHERE sid = ?", (s["sid"],))      # its events go with it
+    cols = [c for c in _backup.SESSION_COLS if c != "sid"]
+    for s in merged.get("sessions", []):
+        row = [s.get(c) if c != "summary_node" or s.get(c) in live else None for c in cols]
+        conn.execute(f"INSERT INTO sessions(sid, {', '.join(cols)}) VALUES (?{',?' * len(cols)}) "
+                     f"ON CONFLICT(sid) DO UPDATE SET {', '.join(c + ' = excluded.' + c for c in cols)}", [s["sid"], *row])
+    ids = {r[0]: r[1] for r in conn.execute("SELECT sid, id FROM sessions")}
+    merged_events = [e for e in merged.get("session_events", []) if e[1] in live and e[0] in ids]
+    keep = {(e[0], e[1], e[2]) for e in merged_events}
+    for e in local.get("session_events", []):
+        if (e[0], e[1], e[2]) not in keep and e[0] in ids:
+            conn.execute("DELETE FROM session_events WHERE session = ? AND node_id = ? AND kind = ?", (ids[e[0]], e[1], e[2]))
+    for sid, node, kind, n, first, last in merged_events:
+        conn.execute("INSERT INTO session_events(session, node_id, kind, n, first, last) VALUES (?,?,?,?,?,?) "
+                     "ON CONFLICT(session, node_id, kind) DO UPDATE SET n = excluded.n, first = excluded.first, "
+                     "last = excluded.last", (ids[sid], node, kind, n, first, last))
 
 
 def rebuild(vault, merged: dict) -> None:
@@ -429,9 +477,19 @@ def _read_remote(d: Path) -> dict:
     for key in ("nodes", "edges", "associations", "universes", "spaces"):
         if not isinstance(remote.get(key), list):
             raise SyncError(f"{FILE} on GitHub is damaged (no '{key}' list); nothing changed")
-    if remote.get("schema_version") != _db.SCHEMA_VERSION:
-        raise SyncError(f"GitHub's copy is schema v{remote.get('schema_version')} but this computer is "
-                        f"v{_db.SCHEMA_VERSION}: update Moonstem on the older computer first")
+    for key in _backup.COMPACT_KEYS:                # optional, but a wrong type means the file is damaged
+        if key in remote and not isinstance(remote[key], list):
+            raise SyncError(f"{FILE} on GitHub is damaged ('{key}' isn't a list); nothing changed")
+    remote["sessions"], remote["session_events"] = _backup.clean_sessions(
+        remote.get("sessions"), remote.get("session_events"))   # skip bad rows instead of crashing on them
+    theirs = remote.get("schema_version")
+    # An OLDER copy on GitHub is fine: this computer reads it (old copies just lack the newer tables)
+    # and uploads the merge in its own, newer format. The not-yet-updated computer then refuses until
+    # it updates. Refusing here too would deadlock: nobody would ever write the new version.
+    older = isinstance(theirs, int) and not isinstance(theirs, bool) and 1 <= theirs < _db.SCHEMA_VERSION
+    if theirs != _db.SCHEMA_VERSION and not older:
+        raise SyncError(f"GitHub's copy is schema v{theirs} but this computer is v{_db.SCHEMA_VERSION}: "
+                        "this computer is the older one. Update Moonstem here, then sync again. Nothing was changed.")
     return remote
 
 
@@ -458,6 +516,9 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                 base = _read_json(base_path) if remote is not None else None
                 if not isinstance(base, dict) or base.get("url") != url:
                     base = None                     # from another repo (or an old format): plain union
+                else:
+                    base["sessions"], base["session_events"] = _backup.clean_sessions(
+                        base.get("sessions"), base.get("session_events"))
                 # Everything from reading this computer's memory to writing the merge happens in one
                 # transaction holding the write lock, so a save made meanwhile can't be overwritten.
                 try:
@@ -475,13 +536,15 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                     result = {"pulled": pull, "pushed": push, "dry_run": dry_run}
                     if dry_run:
                         return result
-                    if not same_data(merged, local):
-                        safety = _backup.backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_presync.json"
-                        _backup.write(vault, safety)
-                        _backup.prune()
+                    notes_differ = not same_data(merged, local, with_sessions=False)
+                    if notes_differ or sessions_differ(merged, local):
+                        if notes_differ:                # (a sessions-only change isn't worth a full safety backup)
+                            safety = _backup.backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_presync.json"
+                            _backup.write(vault, safety)
+                            _backup.prune()
+                            result["safety_backup"] = str(safety)
                         apply(vault, merged, local, in_tx=True)
-                        result["safety_backup"] = str(safety)
-                        rebuild_needed = True
+                        rebuild_needed = notes_differ
                     vault.db.commit()
                 finally:
                     if vault.db.in_transaction:

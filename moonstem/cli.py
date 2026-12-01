@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["stop-hook"]:         # Claude Code Stop hook: make sure exchanges get saved
         from .stophook import main as stop_main
         return stop_main()
+    if argv[:1] == ["session-end"]:       # Claude Code SessionEnd hook: file the conversation, add a fallback summary
+        from .stophook import end_main
+        return end_main()
     if argv[:1] in (["install"], ["uninstall"]):
         from . import install
         return install.main(argv)
@@ -50,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] in (["backup"], ["restore"], ["backups"]):   # JSON backups: backup [file] | restore <file> | backups
         from .backup import main as backup_main
         return backup_main(argv)
+    if argv[:1] == ["update"]:            # keep this program's own code current from GitHub
+        from .update import main as update_main
+        return update_main(argv[1:])
     if argv[:1] == ["sync"]:              # keep several computers in step via a private git repo
         from .sync import main as sync_main
         return sync_main(argv[1:])
@@ -114,6 +120,18 @@ def main(argv: list[str] | None = None) -> int:
     ns.add_argument("universe")
     ns.add_argument("name")
     ns.add_argument("--description", default="")
+
+    ss = sub.add_parser("sessions", help="recent sessions (where notes came from)")
+    ss.add_argument("--limit", type=int, default=20)
+    ss.add_argument("--project")
+    ss.add_argument("action", nargs="?", choices=["backfill"],
+                    help="backfill: give old notes a session (from Claude Code logs, then by time gaps)")
+    ss.add_argument("--dry-run", action="store_true", help="backfill: show what would happen, change nothing")
+    ss.add_argument("--dir", help="backfill: folder of Claude Code logs (default: ~/.claude/projects)")
+    s1 = sub.add_parser("session", help="one session and the notes it touched")
+    s1.add_argument("ref", help="row id, session id, or a unique start of one")
+    tr = sub.add_parser("trail", help="which sessions created, edited or opened a note")
+    tr.add_argument("id")
 
     h = sub.add_parser("history", help="recent changes")
     h.add_argument("--id")
@@ -185,6 +203,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(v.create_universe(args.name, args.kind, args.description))
             elif args.cmd == "space":
                 print(v.create_space(args.universe, args.name, args.description))
+            elif args.cmd == "sessions" and args.action == "backfill":
+                from .backfill import run as backfill_run
+                _print(backfill_run(v.db, args.dir, dry_run=args.dry_run))
+            elif args.cmd == "sessions":
+                _print(v.sessions(args.limit, args.project))
+            elif args.cmd == "session":
+                _print(v.get_session(args.ref))
+            elif args.cmd == "trail":
+                _print(v.trail(args.id))
             elif args.cmd == "history":
                 _print(v.history(args.id, args.limit))
             elif args.cmd == "undo":

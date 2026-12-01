@@ -6,14 +6,22 @@
 const SNAP = window.__MOONSTEM_SNAPSHOT__ || null;
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const STAR = {
-  school: "#8fb3ff", hobbies: "#ff9fc8", habits: "#8fe6c6", projects: "#c3a6ff", writing: "#ffc79a", unsorted: "#b9bdc7",
+  school: "#93aaff", hobbies: "#f2a7c6", habits: "#93dcc0", projects: "#d4d8ef", writing: "#ffc79a", unsorted: "#a9adbb",
   character: "#ff9fc8", place: "#8fe6c6", group: "#c3a6ff", object: "#ffc79a", creature: "#ff8f8f",
   event: "#8fb3ff", rule: "#f0e68c", note: "#b9bdc7",
 };
+// Each link gets a small, fixed bend (from its id, so it never jumps between redraws).
+const CURVE_LIMIT = 1500;
+function bendFor(key) {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
+  const t = ((h >>> 0) % 1000) / 1000;                     // 0..1
+  return (t < 0.5 ? -1 : 1) * (8 + 22 * Math.abs(t - 0.5) * 2);
+}
 const starColor = (n) => STAR[n.space || ""] || STAR[n.kind || ""] || STAR.unsorted;
-const COLORS = { node: "#8d9097", nodeHot: "#f2f2f2", stub: "#6b6d72", edge: "#4a4d55", edgeStrong: "#7c8089",
-                 accent: "#f3d27a", cluster1: "#141519", cluster2: "#1b1d22", label: "#b4b6ba",
-                 faint: "#94969a", ground: "#0b0c0e", text: "#ffffff", adjacent: "#8a8d94" };
+const COLORS = { node: "#c3c8e0", nodeHot: "#ffffff", stub: "#7a7f92", edge: "#5d6378", edgeStrong: "#9aa1b8",
+                 accent: "#f3d27a", cluster1: "#12141c", cluster2: "#1a1d27", label: "#c4c8d6",
+                 faint: "#8f94a6", ground: "#08090e", text: "#f5f6fa", adjacent: "#aab5ff", section: "#7d8296" };
 
 // ------------------------------------------------------------------------------- data access
 const api = SNAP ? {
@@ -64,6 +72,11 @@ function ago(ts) {
 
 // ------------------------------------------------------------------------------- the canvas
 cytoscape.use(cytoscapeFcose);   // fCoSE: force layout that keeps nested sections from overlapping
+// Zoom-dependent sizes are style functions that read VIEW, so a zoom only re-evaluates them
+// (cy.style().update()) instead of adding new style rules each time, which piled up before.
+const VIEW = { z: 1, layout: false };
+const markScale = () => 1.6 * Math.sqrt(VIEW.z) / VIEW.z;   // dots and links shrink only partly when you zoom out
+const perZoom = (px) => () => (VIEW.layout ? px : px / VIEW.z);   // labels: one on-screen size (map size during layout)
 const cy = cytoscape({
   container: $("cy"),
   minZoom: 0.15,
@@ -73,12 +86,13 @@ const cy = cytoscape({
   autoungrabify: true,                // dragging anywhere, even on a note, moves the whole page
   style: [
     { selector: "node.note", style: {
-      "width": "data(size)", "height": "data(size)", "background-color": "data(color)",
-      "background-opacity": 0.82, "underlay-color": "data(color)", "underlay-opacity": 0.14, "underlay-shape": "ellipse", "underlay-padding": 4,
+      "width": (n) => n.data("size") * markScale(), "height": (n) => n.data("size") * markScale(), "background-color": "data(color)",
+      "background-opacity": 0.92, "underlay-color": "data(color)", "underlay-opacity": 0.16, "underlay-shape": "ellipse",
+      "underlay-padding": () => 2 * markScale(),
       "label": "", "color": COLORS.label, "font-family": "Inter, system-ui, sans-serif",
-      "font-size": 12, "font-weight": 500, "text-valign": "bottom", "text-margin-y": 5,
-      "text-wrap": "ellipsis", "text-max-width": 160,
-      "text-outline-width": 3, "text-outline-color": COLORS.ground, "text-outline-opacity": 1,
+      "font-size": perZoom(12), "font-weight": 500, "text-valign": "bottom", "text-margin-y": perZoom(5),
+      "text-wrap": "ellipsis", "text-max-width": perZoom(160),
+      "text-outline-width": perZoom(3), "text-outline-color": COLORS.ground, "text-outline-opacity": 1,
       "transition-property": "background-color, opacity, border-width",   // never size: it changes on every zoom step
       "transition-duration": REDUCED ? 0 : 220,
     } },
@@ -87,13 +101,13 @@ const cy = cytoscape({
     { selector: "node.bridge", style: { "outline-width": 1.5, "outline-color": COLORS.text, "outline-offset": 3 } },
     { selector: "node.hub", style: {
       "width": 1, "height": 1, "background-opacity": 0, "border-width": 0, "events": "no",
-      "label": "", "color": "#5d6067", "font-family": "Inter, system-ui, sans-serif", "font-size": 13,
+      "label": "", "color": COLORS.section, "font-family": "Inter, system-ui, sans-serif", "font-size": 13,
       "font-weight": 600, "text-valign": "center", "text-halign": "center", "text-transform": "uppercase",
       "z-index": 0, "transition-property": "opacity", "transition-duration": REDUCED ? 0 : 220,
     } },
     { selector: "node.seclabel", style: {
       "width": 1, "height": 1, "background-opacity": 0, "border-width": 0, "events": "no", "label": "data(label)",
-      "color": "#6c6f76", "font-family": "Inter, system-ui, sans-serif", "font-size": 11, "font-weight": 600,
+      "color": COLORS.section, "font-family": "Inter, system-ui, sans-serif", "font-size": perZoom(11), "font-weight": 600,
       "text-transform": "uppercase", "text-valign": "top", "text-halign": "center", "z-index": 1,
       "transition-property": "opacity", "transition-duration": REDUCED ? 0 : 220,
     } },
@@ -101,13 +115,15 @@ const cy = cytoscape({
     { selector: "node.seclabel.muted", style: { "label": "" } },
     { selector: "node.note.pulse", style: { "border-width": 3, "border-color": COLORS.accent } },
     { selector: "edge", style: {
-      "width": "mapData(weight, 0, 1, 0.7, 1.8)", "line-color": COLORS.edge, "curve-style": "straight",
-      "opacity": 0.75, "transition-property": "line-color, opacity, width", "transition-duration": REDUCED ? 0 : 220,
+      "width": (e) => (0.6 + (e.data("weight") || 0)) * 0.7 * markScale(), "line-color": "data(color)", "curve-style": "straight",
+      "opacity": 0.32, "transition-property": "line-color, opacity, width", "transition-duration": REDUCED ? 0 : 220,
     } },
-    { selector: "edge.strong", style: { "line-color": COLORS.edgeStrong, "width": "mapData(weight, 0, 1, 1.1, 2.4)" } },
+    { selector: "edge.curved", style: {          // gentle arcs, like threads (only on smaller maps: curves cost more to draw)
+      "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
+    { selector: "edge.strong", style: { "opacity": 0.55, "width": (e) => (1.1 + 1.3 * (e.data("weight") || 0)) * 0.7 * markScale() } },
     { selector: "node.note.hover", style: { "color": COLORS.text, "background-color": COLORS.nodeHot, "z-index": 20 } },
     { selector: "node.note.selected", style: { "border-width": 2, "border-color": COLORS.text, "background-color": COLORS.nodeHot, "color": COLORS.text, "z-index": 30 } },
-    { selector: "node.note.neighbor", style: { "color": COLORS.text, "background-color": "#c4c6cb" } },
+    { selector: "node.note.neighbor", style: { "color": COLORS.text, "background-color": COLORS.adjacent } },
     { selector: "edge.neighbor", style: { "line-color": COLORS.adjacent } },
     { selector: ".faded", style: { "opacity": 0.14 } },
     { selector: "node.hub.faded", style: { "opacity": 0.35 } },
@@ -115,71 +131,104 @@ const cy = cytoscape({
     { selector: "node.note.lit", style: { "background-color": COLORS.accent, "underlay-color": COLORS.accent, "underlay-opacity": 0.35,
       "color": COLORS.text, "opacity": 1, "z-index": 25 } },
     { selector: "node.note.hover, node.note.selected", style: { "underlay-opacity": 0.32 } },
-    { selector: "edge.lit", style: { "line-color": COLORS.accent, "opacity": 0.9, "width": 2, "z-index": 24 } },
+    { selector: "edge.lit", style: { "line-color": COLORS.accent, "opacity": 0.9, "width": () => 1.6 * markScale(), "z-index": 24 } },
   ],
 });
 
-// Labels and dots keep one on-screen size at every zoom (like a map). Which labels show is decided
+// Dots scale with the map, like stars in a star chart: zoomed out they become a fine point cloud,
+// zoomed in they grow. Labels keep one on-screen size at every zoom (like a map). Which labels show is decided
 // by greedy collision culling: notes in priority order (selected, recalled, important, well
 // connected) each get their label only if it doesn't overlap a label already placed.
 const measure = document.createElement("canvas").getContext("2d");
 const textWidth = (t) => { measure.font = '500 12px Inter, system-ui, sans-serif'; return measure.measureText(t).width; };
 
 function updateLabels() {
-  const z = cy.zoom();
-  cy.batch(() => {
-    cy.style().selector("node.note").style({ "font-size": 12 / z, "text-margin-y": 5 / z, "text-outline-width": 3 / z, "text-max-width": 160 / z,
-                                            "underlay-padding": 4 / z })
-      .selector("node.seclabel").style({ "font-size": 11 / z, "text-margin-y": 0 })
-      .update();
-    cy.nodes(".note").forEach((n) => {
-      const px = n.data("size") * Math.min(1.25, Math.max(0.85, 0.9 / z));   // steady on-screen dot size
-      n.style({ width: px / z, height: px / z });
-    });
-  });
+  restyleForZoom();
   placeSectionLabels();
   placeLabels();
+}
+
+// Measured label widths are kept, so each label's text is measured once, not on every zoom.
+const widthCache = new Map();
+function labelWidth(t, upper) {
+  const k = (upper ? "U" : "") + t;
+  let w = widthCache.get(k);
+  if (w === undefined) { w = textWidth(upper ? t.toUpperCase() : t); widthCache.set(k, w); }
+  return w;
+}
+// A grid of 64 px cells: a new label is only checked against the boxes in the cells it touches,
+// not against every box placed so far.
+function boxGrid() {
+  const cells = new Map(), S = 64;
+  const each = (b, f) => {
+    for (let gx = Math.floor(b.x1 / S); gx <= Math.floor(b.x2 / S); gx++)
+      for (let gy = Math.floor(b.y1 / S); gy <= Math.floor(b.y2 / S); gy++) if (f(gx + "," + gy)) return true;
+    return false;
+  };
+  return {
+    add: (b) => { each(b, (k) => { let c = cells.get(k); if (!c) cells.set(k, (c = [])); c.push(b); }); },
+    hits: (a, id) => each(a, (k) => (cells.get(k) || []).some((b) => b.owner !== id && a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1)),
+  };
 }
 
 function placeLabels() {
   const nodes = cy.nodes(".note");
   const pri = (n) => (n.hasClass("selected") ? 1000 : 0) + (n.hasClass("lit") ? 500 : 0) + (n.hasClass("neighbor") ? 200 : 0)
                      + n.data("importance") * 10 + Math.min(10, n.data("degree") * 2);
-  // every dot is an obstacle too, so a label never sits on top of another note
-  const placed = nodes.map((n) => {
-    const p = n.renderedPosition(), r = n.renderedWidth() / 2 + 2;
-    return { x1: p.x - r, x2: p.x + r, y1: p.y - r, y2: p.y + r, owner: n.id() };
+  const vw = cy.width(), vh = cy.height(), M = 40, z = cy.zoom();
+  const grid = boxGrid();
+  // every dot on screen is an obstacle too, so a label never sits on top of another note; off-screen
+  // notes are skipped (nobody sees their labels)
+  const items = [];
+  nodes.forEach((n) => {
+    const p = n.renderedPosition();
+    if (p.x < -M || p.x > vw + M || p.y < -M || p.y > vh + M) { items.push({ n, off: true }); return; }
+    const r = n.renderedWidth() / 2;
+    grid.add({ x1: p.x - r - 2, x2: p.x + r + 2, y1: p.y - r - 2, y2: p.y + r + 2, owner: n.id() });
+    items.push({ n, p, r, pri: pri(n) });
   });
-  const shownSections = [];
-  cy.nodes(".seclabel").filter((l) => l.style("display") !== "none")
-    .sort((a, b) => clusterNotes(b.data("cid")).length - clusterNotes(a.data("cid")).length)
+  const shown = boxGrid(), geo = sectionGeometry();
+  cy.nodes(".seclabel").filter((l) => geo.get(l.data("cid")))
+    .sort((a, b) => geo.get(b.data("cid")).count - geo.get(a.data("cid")).count)
     .forEach((l) => {
-      const p = l.renderedPosition(), w = textWidth(l.data("label").toUpperCase()) * 0.95 + 8;
+      const p = l.renderedPosition(), w = labelWidth(l.data("label"), true) * 0.95 + 8;
       const box = { x1: p.x - w / 2, x2: p.x + w / 2, y1: p.y - 16, y2: p.y + 2, owner: l.id() };
-      const clash = shownSections.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1);
+      const clash = shown.hits(box, l.id());
       l.toggleClass("muted", clash);
-      if (!clash) { shownSections.push(box); placed.push(box); }
+      if (!clash) { shown.add(box); grid.add(box); }
     });
-  const hit = (a, id) => placed.some((b) => b.owner !== id && a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1);
-  const order = nodes.sort((a, b) => pri(b) - pri(a));
+  items.sort((a, b) => (b.pri || 0) - (a.pri || 0));
   cy.batch(() => {
-    order.forEach((n) => {
-      const p = n.renderedPosition(), r = n.renderedWidth() / 2;
-      const w = Math.min(160, textWidth(n.data("label"))) + 6, top = p.y + r + 4;
-      const box = { x1: p.x - w / 2, x2: p.x + w / 2, y1: top, y2: top + 16, owner: n.id() };
-      const keep = n.hasClass("selected") || !hit(box, n.id());   // only the selected note always shows
-      n.toggleClass("labelled", keep);
-      n.toggleClass("unlabelled", !keep);
-      if (keep) placed.push(box);
-    });
+    for (const it of items) {
+      const n = it.n;
+      let keep = n.hasClass("selected");
+      if (!it.off && !keep && (z >= LABEL_ZOOM || n.hasClass("lit"))) {
+        // only the selected note always shows; zoomed far out, only recalled notes keep a name (the sections name the rest)
+        const w = Math.min(160, labelWidth(n.data("label"))) + 6, top = it.p.y + it.r + 4;
+        const box = { x1: it.p.x - w / 2, x2: it.p.x + w / 2, y1: top, y2: top + 16, owner: n.id() };
+        keep = !grid.hits(box, n.id());
+        if (keep) grid.add(box);
+      }
+      if (n.hasClass("labelled") !== keep) { n.toggleClass("labelled", keep); n.toggleClass("unlabelled", !keep); }
+    }
   });
 }
+function restyleForZoom() {
+  VIEW.z = cy.zoom();
+  cy.style().update();
+}
+// While a zoom is moving, nothing is restyled: the map just scales, which is the cheapest frame there is.
+// Dot sizes, label sizes and which labels show catch up once it has been still for a moment.
 let labelTimer = null;
-cy.on("zoom", () => { clearTimeout(labelTimer); labelTimer = setTimeout(updateLabels, 60); });
+cy.on("zoom", () => {
+  clearTimeout(labelTimer);
+  labelTimer = setTimeout(updateLabels, 140);
+});
 
-function noteSize(n) {
-  if (n.stub) return 5;
-  return Math.round(4 + n.importance * 4 + Math.min(4, Math.sqrt(n.degree) * 1.6));
+const LABEL_ZOOM = 0.45;
+function noteSize(n) {                                 // map units: about 3-8.5 px at 100% zoom
+  if (n.stub) return 3;
+  return +(3 + n.importance * 2.5 + Math.min(3, Math.sqrt(n.degree) * 1.1)).toFixed(1);
 }
 
 // Every element has a stable id, so a refresh can change just what changed (no full redraw).
@@ -190,7 +239,7 @@ function buildElements(g) {
     els.push({ group: "nodes", classes: `hub${c.parent && clusterIds.has(c.parent) ? "" : " top"}`,
                data: { id: `h:${c.id}`, label: c.name, cid: c.id } });
     if (c.parent && clusterIds.has(c.parent))
-      els.push({ group: "edges", classes: "tether", data: { id: `t:h:${c.id}`, source: `h:${c.id}`, target: `h:${c.parent}` } });
+      els.push({ group: "edges", classes: "tether", data: { color: "#000000", id: `t:h:${c.id}`, source: `h:${c.id}`, target: `h:${c.parent}` } });
   }
   for (const c of g.clusters) {
     if (!(c.parent && clusterIds.has(c.parent)))
@@ -209,14 +258,19 @@ function buildElements(g) {
                position: state.positions[n.id] ? { ...state.positions[n.id] } : undefined });
     const home = n.cluster && clusterIds.has(n.cluster) ? n.cluster : (loose.length > 1 ? "__loose" : null);
     if (home)                                             // the pull that keeps a section together, instead of a box
-      els.push({ group: "edges", classes: "tether", data: { id: `t:${n.id}`, source: n.id, target: `h:${home}` } });
+      els.push({ group: "edges", classes: "tether", data: { color: "#000000", id: `t:${n.id}`, source: n.id, target: `h:${home}` } });
   }
   const seen = {};
+  const tint = {};                                        // each link takes its source note's colour, faintly
+  for (const n of g.notes) tint[n.id] = n.stub ? COLORS.stub : starColor(n);
+  const curved = g.edges.length <= CURVE_LIMIT;           // arcs look like threads, but cost more to draw
   for (const e of g.edges) {
     const key = `e:${e.source}>${e.target}:${e.rel}`;
     seen[key] = (seen[key] || 0) + 1;
-    els.push({ group: "edges", classes: e.origin === "auto" ? "" : "strong",
-               data: { id: seen[key] > 1 ? `${key}#${seen[key]}` : key, source: e.source, target: e.target, weight: e.weight, rel: e.rel } });
+    const cls = [e.origin === "auto" ? "" : "strong", curved ? "curved" : ""].filter(Boolean).join(" ");
+    els.push({ group: "edges", classes: cls,
+               data: { id: seen[key] > 1 ? `${key}#${seen[key]}` : key, source: e.source, target: e.target, weight: e.weight, rel: e.rel,
+                       bend: bendFor(key), color: tint[e.source] || COLORS.edge } });
   }
   return els;
 }
@@ -231,23 +285,38 @@ function clusterNotes(cid) {
   return cy.nodes(".note").filter((n) => ids.has(n.data("cluster")));
 }
 
-// each section's name sits just above its group of notes
-function placeSectionLabels() {
-  const z = cy.zoom();
+// each section's name sits just above its group of notes. Where each group is only changes when notes
+// move or are added, so its bounding box is worked out once and kept until then.
+let SECTION_GEO = null;
+cy.on("add remove position", () => { SECTION_GEO = null; });
+function sectionGeometry() {
+  if (SECTION_GEO) return SECTION_GEO;
+  SECTION_GEO = new Map();
   cy.nodes(".seclabel").forEach((l) => {
     const group = clusterNotes(l.data("cid"));
-    if (!group.length) { l.style("display", "none"); return; }
-    const bb = group.boundingBox({ includeLabels: false });
-    l.style("display", "element");
-    l.position({ x: (bb.x1 + bb.x2) / 2, y: bb.y1 - 10 / z });
+    SECTION_GEO.set(l.data("cid"), group.length ? { bb: group.boundingBox({ includeLabels: false }), count: group.length } : null);
   });
+  return SECTION_GEO;
+}
+function placeSectionLabels() {
+  const z = cy.zoom(), geo = sectionGeometry();
+  cy.batch(() => {
+    cy.nodes(".seclabel").forEach((l) => {
+      const g = geo.get(l.data("cid"));
+      if (!g) { l.style("display", "none"); return; }
+      l.style("display", "element");
+      l.position({ x: (g.bb.x1 + g.bb.x2) / 2, y: g.bb.y1 - 10 / z });
+    });
+  });
+  SECTION_GEO = geo;          // moving the labels themselves doesn't change the groups
 }
 
 function runLayout(keep) {
   const notes = cy.nodes(".note");
   if (!notes.length) return;
   // lay out with every label showing, so the layout reserves room for them; extras hide afterwards
-  cy.style().selector("node.note").style({ "font-size": 12, "text-margin-y": 5, "text-max-width": 160 }).update();
+  VIEW.layout = true;
+  cy.style().update();
   notes.addClass("labelled");
   const layout = cy.elements().not(".seclabel").layout({
     name: "fcose", quality: "proof", randomize: !keep, animate: keep && !REDUCED, animationDuration: 500,
@@ -260,6 +329,7 @@ function runLayout(keep) {
   layout.one("layoutstop", () => {
     cy.nodes(".note, .hub").forEach((n) => { state.positions[n.id()] = { ...n.position() }; });
     notes.removeClass("labelled");
+    VIEW.layout = false;
     if (!keep) fitAll(false);
     updateLabels();
   });
@@ -642,6 +712,73 @@ cy.on("tap", "node.note", (e) => select({ type: "note", id: e.target.id() }));
 cy.on("tap", (e) => { if (e.target === cy) select(null); });
 cy.on("mouseover", "node.note", (e) => { e.target.addClass("hover"); $("cy").style.cursor = "pointer"; });
 cy.on("mouseout", "node.note", (e) => { e.target.removeClass("hover"); $("cy").style.cursor = ""; });
+// Momentum. Zooming adds speed instead of jumping, and the speed fades out by friction, so a hard
+// pinch or a fast Ctrl+scroll keeps gliding a little after you let go. A drag that ends while the map is
+// still moving flings it the same way. One animation loop runs only while something is moving.
+const MOTION = (() => {
+  const ZOOM_PER_DELTA = 0.00003;      // log-zoom speed (per ms) added by each wheel unit; one notch = about the old step
+  const FRICTION = 0.9;                // speed kept per 60 fps frame
+  let zv = 0, at = { x: 0, y: 0 }, pv = { x: 0, y: 0 }, raf = null, last = 0;
+  let dragging = false, samples = [];
+  function step(now) {
+    const dt = Math.min(48, now - last || 16.7);
+    last = now;
+    const keep = Math.pow(FRICTION, dt / 16.7);
+    if (zv) {
+      const z0 = cy.zoom();
+      const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), z0 * Math.exp(zv * dt)));
+      cy.zoom({ level, renderedPosition: at });
+      zv = level === z0 || Math.abs(zv) < 0.00002 ? 0 : zv * keep;   // stop at a zoom limit or when it has faded
+    }
+    if (pv.x || pv.y) {
+      cy.panBy({ x: pv.x * dt, y: pv.y * dt });
+      pv = { x: pv.x * keep, y: pv.y * keep };
+      if (Math.hypot(pv.x, pv.y) < 0.02) pv = { x: 0, y: 0 };
+    }
+    raf = zv || pv.x || pv.y ? requestAnimationFrame(step) : null;
+  }
+  const run = () => { if (!raf) { last = performance.now(); raf = requestAnimationFrame(step); } };
+  function zoomBy(delta, point) {
+    at = point;
+    zv = Math.max(-0.02, Math.min(0.02, zv + delta * ZOOM_PER_DELTA));
+    run();
+  }
+  // Pinch: zoom exactly with the fingers (no added lag), track how fast they move, and when they
+  // lift (no event for 70 ms) hand that speed to the glide.
+  let pinchV = 0, pinchAt = 0, pinchEnd = null;
+  function pinch(delta, point) {
+    const now = performance.now();
+    zv = 0;
+    const step = delta * 0.005;                               // log-zoom for this event (the old pinch speed)
+    const z0 = cy.zoom();
+    cy.zoom({ level: Math.min(cy.maxZoom(), Math.max(cy.minZoom(), z0 * Math.exp(step))), renderedPosition: point });
+    const dt = Math.max(4, Math.min(60, now - pinchAt || 16));
+    pinchV = now - pinchAt > 120 ? step / dt : pinchV * 0.6 + (step / dt) * 0.4;   // smoothed finger speed
+    pinchAt = now;
+    at = point;
+    clearTimeout(pinchEnd);
+    pinchEnd = setTimeout(() => {
+      if (Math.abs(pinchV) > 0.0004) { zv = Math.max(-0.01, Math.min(0.01, pinchV)); run(); }
+      pinchV = 0;
+    }, 70);
+  }
+  function stop() { zv = 0; pv = { x: 0, y: 0 }; clearTimeout(pinchEnd); pinchV = 0; }
+  $("cy").addEventListener("pointerdown", () => { stop(); dragging = true; samples = []; });
+  cy.on("pan", () => { if (dragging) { const p = cy.pan(); samples.push({ t: performance.now(), x: p.x, y: p.y }); if (samples.length > 8) samples.shift(); } });
+  window.addEventListener("pointerup", () => {
+    if (!dragging) return;
+    dragging = false;
+    const now = performance.now(), recent = samples.filter((s) => now - s.t < 100);
+    if (REDUCED || recent.length < 2 || now - recent[recent.length - 1].t > 50) return;   // it had already stopped
+    const a = recent[0], b = recent[recent.length - 1], dt = Math.max(8, b.t - a.t);
+    const v = { x: (b.x - a.x) / dt, y: (b.y - a.y) / dt };
+    if (Math.hypot(v.x, v.y) < 0.3) return;                                         // a slow drag just stops
+    pv = v;
+    run();
+  });
+  return { zoomBy, pinch, stop };
+})();
+
 // Move it like a page: the wheel / two-finger scroll pans, Shift+wheel pans sideways,
 // Ctrl+wheel (and a trackpad pinch, which arrives as Ctrl+wheel) zooms around the pointer.
 $("cy").addEventListener("wheel", (e) => {
@@ -649,9 +786,14 @@ $("cy").addEventListener("wheel", (e) => {
   const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? $("cy").clientHeight : 1;
   if (e.ctrlKey || e.metaKey) {
     const rect = $("cy").getBoundingClientRect();
-    const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), cy.zoom() * Math.exp(-e.deltaY * unit * 0.005)));
-    cy.zoom({ level, renderedPosition: { x: e.clientX - rect.left, y: e.clientY - rect.top } });
+    const at = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    if (REDUCED) {
+      const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), cy.zoom() * Math.exp(-e.deltaY * unit * 0.005)));
+      cy.zoom({ level, renderedPosition: at });
+    } else if (Math.abs(e.deltaY * unit) < 40 || !Number.isInteger(e.deltaY)) MOTION.pinch(-e.deltaY * unit, at);   // trackpad pinch: small, fractional steps
+    else MOTION.zoomBy(-e.deltaY * unit, at);                                                                         // mouse wheel notch
   } else {
+    MOTION.stop();
     const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * unit;
     const dy = (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * unit;
     cy.panBy({ x: -dx, y: -dy });
@@ -794,38 +936,63 @@ const remember = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 
 const recalled = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 
 // ------------------------------------------------------------------------------- deep space behind the map
-// A plain <canvas> under the graph: three layers of stars at different depths (they shift at
-// different speeds when you pan: parallax), gentle twinkle and drift, and faint nebula clouds.
-// About 30 frames a second, paused when the window is hidden or in Write mode, still if the
-// system asks for reduced motion.
+// A plain <canvas> behind the whole window (the glass panels blur it): three layers of stars at
+// different depths (parallax when you pan), gentle twinkle and drift, faint violet nebulae and a
+// little gold dust. Kept cheap on purpose:
+//   - the nebulae are painted once into a small offscreen canvas and re-painted only every ~2 s,
+//     then stretched over the window (one drawImage instead of three full-window gradients a frame);
+//   - small stars are squares (fillRect), only the few near ones are round, and the colour is only
+//     changed when it differs from the last star's;
+//   - about 24 frames a second, paused when the window is hidden or not focused, and still if the
+//     system asks for reduced motion.
 const SPACE = (() => {
   const canvas = $("space");
   const ctx = canvas.getContext("2d");
   const LAYERS = [                                       // far → near: more, smaller, dimmer, slower
-    { count: 420, depth: 0.03, size: [0.35, 0.9], alpha: [0.18, 0.5], drift: 0.0035 },
-    { count: 170, depth: 0.08, size: [0.6, 1.3], alpha: [0.3, 0.75], drift: 0.007 },
-    { count: 46, depth: 0.16, size: [1.0, 1.9], alpha: [0.5, 0.95], drift: 0.012 },
+    { count: 380, depth: 0.03, size: [0.5, 1.0], alpha: [0.16, 0.45], drift: 0.0035, round: false },
+    { count: 150, depth: 0.08, size: [0.8, 1.4], alpha: [0.28, 0.7], drift: 0.007, round: false },
+    { count: 40, depth: 0.16, size: [1.0, 1.9], alpha: [0.5, 0.95], drift: 0.012, round: true },
   ];
-  const TINTS = ["255,255,255", "214,224,255", "255,236,214", "222,246,255", "236,226,255"];
+  const TINTS = ["255,255,255", "236,239,255", "214,222,255", "255,240,214", "226,231,246"];
   const NEBULAE = [                                      // slow, faint clouds of colour
-    { x: 0.22, y: 0.28, r: 0.55, rgb: "68,80,170", a: 0.11, period: 140 },
-    { x: 0.78, y: 0.62, r: 0.6, rgb: "120,62,150", a: 0.09, period: 170 },
-    { x: 0.55, y: 0.95, r: 0.5, rgb: "40,120,130", a: 0.07, period: 200 },
+    { x: 0.2, y: 0.25, r: 0.6, rgb: "110,125,230", a: 0.09, period: 140 },    // faint periwinkle
+    { x: 0.8, y: 0.6, r: 0.62, rgb: "90,100,150", a: 0.08, period: 170 },     // cool grey-blue
+    { x: 0.5, y: 0.98, r: 0.5, rgb: "60,75,130", a: 0.08, period: 200 },
+    { x: 0.62, y: 0.32, r: 0.22, rgb: "255,210,130", a: 0.03, period: 230 },   // gold dust
   ];
   const TILE = 1600;                                     // stars live in a repeating tile, so panning never runs out
+  const FRAME_MS = 41;                                   // ~24 fps: plenty for a slow sky
   const rand = (a, b) => a + Math.random() * (b - a);
   const stars = LAYERS.map((L) => Array.from({ length: L.count }, () => ({
     x: Math.random() * TILE, y: Math.random() * TILE, r: rand(...L.size), a: rand(...L.alpha),
     tint: TINTS[(Math.random() * TINTS.length) | 0], speed: rand(0.4, 1.4), phase: Math.random() * 6.28,
   })));
-  let w = 0, h = 0, dpr = 1, raf = null, last = 0;
+  const fog = document.createElement("canvas");          // the nebulae, painted small and stretched
+  const fctx = fog.getContext("2d");
+  let fogAt = -1e9;
+  let w = 0, h = 0, dpr = 1, raf = null, last = 0, focused = document.hasFocus();
+
+  function paintFog(t) {
+    const fw = Math.max(64, Math.round(w / 6)), fh = Math.max(64, Math.round(h / 6));
+    if (fog.width !== fw || fog.height !== fh) { fog.width = fw; fog.height = fh; }
+    fctx.clearRect(0, 0, fw, fh);
+    for (const n of NEBULAE) {
+      const k = (t / n.period) * 6.283;
+      const cx = (n.x + 0.04 * Math.sin(k)) * fw, cyy = (n.y + 0.03 * Math.cos(k)) * fh;
+      const g = fctx.createRadialGradient(cx, cyy, 0, cx, cyy, n.r * Math.max(fw, fh));
+      g.addColorStop(0, `rgba(${n.rgb},${n.a})`);
+      g.addColorStop(1, `rgba(${n.rgb},0)`);
+      fctx.fillStyle = g;
+      fctx.fillRect(0, 0, fw, fh);
+    }
+  }
 
   function resize() {
-    const box = canvas.parentElement.getBoundingClientRect();
     dpr = Math.min(2, window.devicePixelRatio || 1);
-    w = box.width; h = box.height;
+    w = window.innerWidth; h = window.innerHeight;
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
+    fogAt = -1e9;
     draw(performance.now());
   }
 
@@ -833,29 +1000,24 @@ const SPACE = (() => {
     const t = REDUCED ? 0 : now / 1000;
     const pan = cy.pan(), z = cy.zoom();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#07080b";
+    ctx.fillStyle = "#08090e";
     ctx.fillRect(0, 0, w, h);
-    for (const n of NEBULAE) {
-      const k = Math.sin((t / n.period) * 6.283);
-      const cx = (n.x + 0.04 * k) * w + pan.x * 0.015, cyy = (n.y + 0.03 * Math.cos((t / n.period) * 6.283)) * h + pan.y * 0.015;
-      const g = ctx.createRadialGradient(cx, cyy, 0, cx, cyy, n.r * Math.max(w, h));
-      g.addColorStop(0, `rgba(${n.rgb},${n.a})`);
-      g.addColorStop(1, `rgba(${n.rgb},0)`);
-      ctx.fillStyle = g;
-      ctx.fillRect(0, 0, w, h);
-    }
+    if (now - fogAt > 2000 || REDUCED) { paintFog(t); fogAt = now; }
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(fog, pan.x * 0.015, pan.y * 0.015, w, h);
+    let style = "";
     LAYERS.forEach((L, i) => {
       const scale = 1 + (z - 1) * L.depth * 0.6;          // nearer layers grow a little more when you zoom
       const ox = pan.x * L.depth + t * L.drift * 60, oy = pan.y * L.depth + t * L.drift * 18;
       for (const s of stars[i]) {
-        let x = ((s.x * scale + ox) % TILE + TILE) % TILE, y = ((s.y * scale + oy) % TILE + TILE) % TILE;
+        const x = ((s.x * scale + ox) % TILE + TILE) % TILE, y = ((s.y * scale + oy) % TILE + TILE) % TILE;
+        const tw = REDUCED ? 1 : 0.72 + 0.28 * Math.sin(t * s.speed + s.phase);
+        const next = `rgba(${s.tint},${(s.a * tw).toFixed(2)})`;
+        if (next !== style) { ctx.fillStyle = next; style = next; }
         for (let tx = x; tx < w; tx += TILE) {
           for (let ty = y; ty < h; ty += TILE) {
-            const tw = REDUCED ? 1 : 0.72 + 0.28 * Math.sin(t * s.speed + s.phase);
-            ctx.fillStyle = `rgba(${s.tint},${(s.a * tw).toFixed(3)})`;
-            ctx.beginPath();
-            ctx.arc(tx, ty, s.r, 0, 6.283);
-            ctx.fill();
+            if (L.round) { ctx.beginPath(); ctx.arc(tx, ty, s.r, 0, 6.283); ctx.fill(); }
+            else ctx.fillRect(tx - s.r / 2, ty - s.r / 2, s.r, s.r);
           }
         }
       }
@@ -864,15 +1026,18 @@ const SPACE = (() => {
 
   function frame(now) {
     raf = null;
-    if (document.hidden) return;
-    if (now - last >= 33) { last = now; draw(now); }     // ~30 fps is plenty for a slow sky
+    if (document.hidden || !focused) return;
+    if (now - last >= FRAME_MS) { last = now; draw(now); }
     if (!REDUCED) raf = requestAnimationFrame(frame);
   }
-  function wake() { if (!raf && !document.hidden) raf = requestAnimationFrame(frame); }
+  function wake() { if (!raf && !document.hidden && focused) raf = requestAnimationFrame(frame); }
 
-  new ResizeObserver(resize).observe(canvas.parentElement);
+  window.addEventListener("resize", resize);
   document.addEventListener("visibilitychange", wake);
-  cy.on("pan zoom", () => { if (REDUCED) draw(0); });  // still sky: just follow the map
+  window.addEventListener("focus", () => { focused = true; wake(); });
+  window.addEventListener("blur", () => { focused = false; });
+  cy.on("pan zoom", () => { if (REDUCED || !focused) draw(performance.now()); });  // a still sky still follows the map
+  resize();
   return { wake, resize };
 })();
 

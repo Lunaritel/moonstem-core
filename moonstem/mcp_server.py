@@ -10,6 +10,8 @@ MANUAL is sent once when Claude connects: it's how Claude learns to use the memo
 from __future__ import annotations
 
 import functools
+import os
+import time
 
 from typing_extensions import NotRequired, TypedDict   # (comes with mcp; typing's TypedDict needs Python 3.12+ here)
 from mcp.server.mcpserver import MCPServer
@@ -61,10 +63,16 @@ RULES
 - Never store secrets (passwords, keys, card numbers). The guard refuses them; save the note
   without the secret.
 - Clusters (sections) form by themselves. memory_overview shows them and lets you name them well.
+
+SESSIONS
+- When the user wraps up (bye, thanks, that's all, done for today), or after a session that changed
+  several notes, call memory_session_summary with 2-4 sentences: what was done, decisions, next steps.
+  One summary per session: calling it again updates it. memory_sessions / memory_session_get read them.
 """
 
 server = MCPServer("moonstem", title="Moonstem memory", instructions=MANUAL)
 _vault: Vault | None = None
+_START_PROJECT = ""    # the project folder's name, captured at start (sessions)
 
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
@@ -87,6 +95,7 @@ def vault() -> Vault:
     global _vault
     if _vault is None:
         _vault = Vault()
+        _vault.session_info.update(source="mcp", project=_START_PROJECT)
         try:
             _vault.refresh_embeddings()   # fill in meaning-vectors for notes saved without them (no-op if off)
             _vault.db.commit()
@@ -116,7 +125,8 @@ def _links(node_id: str) -> list[str]:
 @friendly
 def memory_context(query: str, budget: int = 1500, universe: str = "real", space: str | None = None) -> str:
     """Relevant memories for a question, packed to fit `budget` tokens (best notes in full, then summaries, then [id] pointers)."""
-    return vault().context(query, budget=max(50, min(budget, 20000)), universe=universe, space=space)
+    return vault().context(query, budget=max(50, min(budget, 20000)), universe=universe, space=space,
+                           record=True)
 
 
 @server.tool(annotations=READ)
@@ -213,6 +223,10 @@ def memory_get_many(ids: list[str]) -> list[dict]:
             v.reinforce(opened)
         except Exception:
             pass                      # learning is a bonus: never fail the read over it
+    try:
+        v.record_recalled(opened)
+    except Exception:
+        pass                          # so is the session trail
     return out
 
 
@@ -318,8 +332,60 @@ def memory_universe(name: str, description: str = "") -> str:
     return f"Created universe '{vault().create_universe(name, 'fiction', description)}'"
 
 
+@server.tool(annotations=WRITE)
+@friendly
+def memory_session_summary(summary: str) -> dict:
+    """Write this session's summary (2-4 sentences: what was done, decisions, next steps). One per session; calling again updates it."""
+    return _brief(vault().session_summary(summary))
+
+
+def _day(t) -> str:
+    return time.strftime("%b %d %H:%M", time.localtime(t)).replace(" 0", " ", 1)
+
+
+def _session_line(s: dict) -> str:
+    where = f" [{s['project']}]" if s.get("project") else ""
+    name = s.get("title") or "(untitled)"
+    made = f", {s['created']} new/{s['edited']} edited" if "created" in s else ""
+    return f"#{s['id']} {_day(s['started'])}{where} {name}{made}"
+
+
+@server.tool(annotations=READ)
+@friendly
+def memory_sessions(limit: int = 10, project: str | None = None) -> str:
+    """Recent work sessions, newest first (id, time, project, title, notes made). Open one with memory_session_get."""
+    rows = vault().sessions(max(1, min(limit, 50)), project or None)
+    return "\n".join(_session_line(s) for s in rows) or "(no sessions recorded yet)"
+
+
+@server.tool(annotations=READ)
+@friendly
+def memory_session_get(ref: str) -> str:
+    """One session: its summary, the notes it touched, and the sessions most like it. ref = the #id from memory_sessions."""
+    s = vault().get_session(ref.lstrip("#"), limit=30)
+    lines = [_session_line(s)]
+    if s["summary_text"]:
+        lines.append("Summary: " + s["summary_text"])
+        if not s["summary_node"]:
+            lines.append("(automatic summary: no written one yet)")
+    if s["notes"]:
+        lines.append("Notes touched:")
+        lines += [f"- {n['title']} [id:{n['node_id']}] ({n['kind']})" for n in s["notes"]]
+    if s["related"]:
+        lines.append("Related sessions:")
+        lines += [f"- #{r['id']} {_day(r['started'])}" + (f" [{r['project']}]" if r["project"] else "")
+                  + f" {r['title'] or '(untitled)'}: {r['shared']} shared note(s), score {r['score']}" for r in s["related"]]
+    return "\n".join(lines)
+
+
 def main() -> int:
+    global _START_PROJECT
     from .db import leave_caller_folder
+    from .sessions import project_name
+    try:
+        _START_PROJECT = project_name(os.getcwd())    # which project this session is in, before we move away
+    except Exception:
+        pass
     leave_caller_folder()               # Claude/OpenCode start it in the project folder: don't lock that folder
     try:
         server.run("stdio")

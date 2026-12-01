@@ -15,7 +15,7 @@ from pathlib import Path
 
 # The schema is built in versions. A brand-new database gets the v1 schema, then every migration
 # in order, so the upgrade path that existing users take is exercised on every fresh install.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_V1 = """
 -- A universe is a reality. 'real' is your life. Each fictional world gets its own.
@@ -206,6 +206,34 @@ MIGRATIONS = {
     END;
     INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
     """,
+    # v7 (Phase 11): sessions. Where each note came from. One row per session; one row per
+    # (session, note, kind) in session_events, with a counter and first/last second, so editing a
+    # note 50 times in a session is still ONE small row. Times are whole seconds (smaller on disk).
+    7: """
+    CREATE TABLE sessions(
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused, so a stale id can't hit another session
+        sid          TEXT NOT NULL UNIQUE,   -- Claude Code's session id, or 'p:<hex>' for one Moonstem process
+        source       TEXT NOT NULL DEFAULT '',
+        project      TEXT NOT NULL DEFAULT '',  -- a folder name, never a full path (paths are personal)
+        title        TEXT NOT NULL DEFAULT '',
+        started      INTEGER NOT NULL,
+        ended        INTEGER NOT NULL,       -- last activity
+        tpos         INTEGER NOT NULL DEFAULT 0,  -- how far into the conversation log we have read
+        summary_node TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+        summary      TEXT,                   -- automatic fallback summary (<= 600 chars), when Claude wrote none
+        inferred     INTEGER NOT NULL DEFAULT 0   -- 1 = guessed afterwards (backfill), not seen live
+    );
+    CREATE TABLE session_events(
+        session INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        kind    INTEGER NOT NULL,            -- 0 created, 1 edited, 2 opened, 3 recalled
+        n       INTEGER NOT NULL DEFAULT 1,
+        first   INTEGER NOT NULL,
+        last    INTEGER NOT NULL,
+        PRIMARY KEY (session, node_id, kind)
+    ) WITHOUT ROWID;
+    CREATE INDEX session_events_node ON session_events(node_id, kind);   -- 'where did this note start?' and the trail
+    """,
 }
 
 
@@ -244,7 +272,7 @@ def leave_caller_folder() -> Path:
     return Path.cwd()
 
 
-def connect(path: str | Path, readonly: bool = False) -> sqlite3.Connection:
+def connect(path: str | Path, readonly: bool = False, timeout: float | None = None) -> sqlite3.Connection:
     """Open (or create) a Moonstem database and make sure its schema is up to date.
 
     readonly=True opens it for reading only (used by the per-message hook). In WAL mode a reader
@@ -253,7 +281,8 @@ def connect(path: str | Path, readonly: bool = False) -> sqlite3.Connection:
     """
     if readonly:
         uri = Path(path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=1.0)
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                               timeout=1.0 if timeout is None else timeout)
         conn.row_factory = sqlite3.Row
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version != SCHEMA_VERSION:
@@ -262,7 +291,8 @@ def connect(path: str | Path, readonly: bool = False) -> sqlite3.Connection:
         return conn
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = (sqlite3.connect(str(path), check_same_thread=False) if timeout is None
+            else sqlite3.connect(str(path), check_same_thread=False, timeout=timeout))
     conn.row_factory = sqlite3.Row            # rows behave like dicts: row["title"]
     # Lets deleted space be handed back to the disk (only takes effect on a brand-new file).
     conn.execute("PRAGMA auto_vacuum = INCREMENTAL")

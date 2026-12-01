@@ -335,7 +335,7 @@ Every real card number passes a simple test. From the right, double every second
 a lot.
 
 ### Safe config edits
-The installer edits your Claude Code settings, which also hold Orca's hooks. So it:
+The installer edits your Claude Code settings, which also hold OtherApp's hooks. So it:
 1. **backs up** the file first,
 2. **adds** its entry without touching others, recognising its own entry by a marker,
 3. writes **atomically**: to a temp file, then swaps it in, so a crash can't leave a half-written file,
@@ -690,6 +690,40 @@ A socket (or file) is a resource the operating system hands out in limited numbe
 ### State lives in a process
 Each running program (process) has its own memory. The hook, the background service and the MCP server are separate processes, so "the last recall" saved in a variable in one is invisible to the others. Anything that must be shared has to go through a shared place: the database, or the shape of the request itself, like "these notes were opened in one call".
 
+### Fast-forward: the safe kind of `git pull`
+A `git pull` can do two things: just move your branch forward along GitHub's history (a *fast-forward*, nothing of yours is touched), or *merge* your own different commits with GitHub's, which can conflict. Updating a program's code should never surprise anyone, so `update` only allows the first (`--ff-only`). If you have your own commits, or unsaved edits to tracked files, it stops and tells you why instead of guessing.
+
+### A background job should be polite
+It checks at most once a day, and sooner only after a *failure* (an hour later, because being offline is temporary). It runs as its own process so a slow network can't freeze the main service, and it records what happened in a small state file you can read with `update status`.
+
+## Studio redesign (liquid glass)
+
+### Glass in CSS: backdrop-filter
+`backdrop-filter: blur(16px)` blurs whatever is *behind* an element (unlike `filter`, which blurs the element itself). With a semi-transparent background, a light gradient "sheen" and a thin bright border, the panel looks like frosted glass. It only looks like glass if there is something interesting behind it, which is why the starfield now covers the whole window instead of just the map.
+
+### Why blur is the expensive part
+The browser has to re-blur the area behind a glass panel every time that area changes. Our sky animates, so each glass panel is re-composited on every frame. So: glass on a few big panels only, a modest blur radius, and a slower sky (~24 frames a second, paused when the window isn't focused).
+
+### Caching a drawing (offscreen canvas)
+The nebula clouds move so slowly that redrawing them 24 times a second is wasted work. They're painted once into a small hidden canvas (1/6 of the window size), re-painted every ~2 seconds, and stretched over the window with one `drawImage`. Painting small and stretching is fine because clouds are blurry anyway.
+
+### The cascade: later rules win
+In CSS, when two rules of equal strength set the same property, the one further down the file wins. A first attempt at this redesign "did nothing" because an old `.space { position: absolute }` rule further down still won over the new one; the fix was to replace the old rule rather than add a new one above it.
+
+## Studio polish: momentum, star-chart dots, calmer colours
+
+### Momentum (velocity + friction)
+Before, each Ctrl+scroll or pinch step changed the zoom right away, so letting go stopped it dead. Now each step adds *speed* instead, and an animation loop moves the zoom by that speed every frame, keeping 90% of the speed each frame (that's the friction). Fast input builds up speed, and after you let go the speed fades out over about a third of a second, so it glides to a stop. Dragging the map works the same way: if the map was still moving when you let go, it keeps sliding and slows down. The loop only runs while something is moving.
+
+### Dots that scale like a star chart
+Dots used to stay one size on screen whatever the zoom, so zoomed out, hundreds of same-size dots overlapped into a blob. Now they shrink when you zoom out, but only partly (by the square root of the zoom), so the zoomed-out view becomes a fine constellation that's still visible.
+
+### Style functions instead of piling up rules
+Cytoscape's `cy.style().selector(...).style(...)` *adds* a new rule every time it's called. The old code called it after every zoom, so the stylesheet kept growing, and every restyle got slower the longer the Studio stayed open. Now the sizes are **functions** (`width: (n) => n.data("size") * markScale()`) that read the current zoom, and a zoom just re-runs them with `cy.style().update()` (about 1.5 ms for 480 notes). The rule count stays fixed.
+
+### Smooth pinching: do nothing expensive while moving
+A pinch should follow your fingers exactly, so a pinch zooms directly; only when your fingers lift does the measured speed carry on as a glide. (A mouse-wheel notch, which is one big jump, gets the smooth speed push instead.) While a zoom is moving, nothing is restyled at all: the map just scales. Dot sizes and labels catch up 140 ms after it stops. Choosing which labels fit used to take ~60 ms, enough to freeze a few frames whenever a pinch paused. Now it's ~19 ms, because (1) each label's width is measured once and remembered, (2) each section's outline is worked out once until notes move, (3) off-screen notes are skipped, and (4) a **spatial grid** splits the screen into 64 px cells, so each new label is only checked against the labels in the cells it touches, not against every label placed so far.
+
 ## Sync safety (2026-11-30)
 
 ### "I couldn't look" is not "there was nothing there"
@@ -703,3 +737,99 @@ Reading this computer's memory, merging and writing the result now happen inside
 
 ### All-or-nothing replacement
 Restore used to delete the memory file first and then fill a new one, so any error left you with nothing. Now it builds the new memory in a temporary file and only swaps it in (`os.replace`, an *atomic* rename: it either fully happens or not at all) once it's complete.
+
+## Phase 11a: session memory (2026-11-30)
+
+### Coalescing: one row per thing, with a counter
+Logging every save as its own row grows forever (edit a note 50 times → 50 rows). Instead we keep
+one row per (session, note, kind) with a counter `n` and the first/last time. The 50 edits become
+one row with n = 50. This is called *coalescing*. It loses the exact time of edits 2-49, which nobody needs.
+
+### WITHOUT ROWID tables
+Normally every SQLite table has a hidden number column (the rowid) plus a separate index for the
+primary key, so the key is stored twice. A `WITHOUT ROWID` table is stored *as* its primary-key
+index: smaller and faster when you always look rows up by that key, as `session_events` does.
+
+### Adoption: a temporary name that gets replaced later
+The MCP server can't know which Claude Code conversation is calling it. So it files events under a
+temporary "process session" (`p:` + random hex). After each reply, the Stop hook reads the new part
+of the conversation's transcript (from a saved byte offset: *incremental parsing*), sees which notes
+that turn wrote, and moves (*adopts*) those events into the real session. Only events inside the
+turn's time window move, so an older session's history of the same note stays put.
+
+### Savepoints: a transaction inside a transaction
+Session bookkeeping runs inside the save's transaction. If it failed, it must not undo the save.
+`SAVEPOINT rec` marks a point; `ROLLBACK TO rec` undoes only what came after it. If SQLite itself
+threw the whole transaction away (disk full), we re-raise instead of pretending the save worked.
+
+### AUTOINCREMENT and id reuse
+A plain `INTEGER PRIMARY KEY` may hand a deleted row's number to the next new row. Anything still
+holding the old number would then point at the wrong session. `AUTOINCREMENT` never reuses numbers.
+
+## Phase 11b
+
+### IDF-style weighting: rare shared things count more
+Two sessions that both touched a note you use every day tell you little; two that both touched a
+note almost nobody opens tell you a lot. So each shared note adds `1 / log2(1 + df)`, where `df` is
+how many sessions touched it. The same idea (inverse document frequency) powers the word search.
+
+### Exponential decay
+`0.5 * exp(-gap_hours / 168)` gives sessions close in time a bonus that fades smoothly: full at
+zero gap, about 37% of it after a week (168 h), nearly nothing after a few months. No cliff, and
+no table of "recent" flags to maintain.
+
+### Atomic rename to claim a spool file
+The per-message hook may not write the database, so it appends a line to `recall.spool`. The Stop
+hook must read that file without losing lines a hook appends meanwhile. It renames the file to
+`recall.spool.<pid>.work` in one atomic step (`os.replace`): every line lands either in the claimed
+file or in a fresh spool. Whoever renamed owns the file, so two Stop hooks can't read the same one.
+Work files left by a crash are picked up after 10 minutes.
+
+### Extractive vs written summaries
+An *extractive* summary only quotes things already there (your first prompts, note titles): cheap,
+instant, never wrong, but dull. A *written* summary is composed by Claude (decisions, next steps):
+better, but it costs a reply and only exists if Claude does it. Moonstem keeps the extractive one as
+a fallback and prefers the written one whenever it exists.
+
+## Phase 11c
+
+### Streaming a big file, and idempotent backfill
+Conversation logs can total hundreds of MB, so the sweep never loads a file: it reads one line at a
+time (`readline`), memory stays at one line, and a cheap byte test (`b'"tool_use"' in line`) skips
+nearly every line before the costly `json.loads`. A line over 4 MB is skipped unread; a half-written
+last line is left alone and the saved read position stops before it, so the live Stop hook picks it up.
+
+*Idempotent* means running it twice leaves the same result as once. The trick is to SET from the
+evidence rather than add to it: an event's count becomes `max(stored, found)`, first time `min`,
+last time `max`. Doing the same thing again changes nothing, and a session the live hook already
+recorded keeps what it had. A log whose stored position already covers the whole file is skipped.
+
+### A deterministic id for guessed groups
+Notes with no known session are sorted by time and cut wherever the gap exceeds 2 hours. Each group
+gets the id `h:<day>-<first note id>`, computed from the data itself, so a re-run produces the same
+id and finds the existing session instead of making a duplicate. Its project is guessed from real
+sessions around that time, and the row is marked `inferred = 1`: an honest "this is a guess".
+
+### Dry run by rollback
+`--dry-run` does the whole job, counts what changed, then calls `rollback()`, so the numbers are
+exactly what a real run would give, with nothing left behind.
+
+### Syncing sessions: a union with a per-field rule (sync and backup)
+Notes need a three-way merge because either side may delete or edit them. Sessions and their events
+only ever grow, so they need no "base": we take the *union* and settle each clash with a rule that
+gives the same answer whichever computer runs it (`started` = earliest, `ended` = latest, a counter
+= the larger one). Rules like this, where order and repetition never change the result, are why
+running a sync twice changes nothing (*idempotent*). A note deleted on one computer disappears from
+the merge, and the events pointing at it are dropped with it, just like a foreign key cascade.
+
+### Natural keys: never share your local row numbers
+Each computer numbers its sessions 1, 2, 3 on its own, so "session 7" means different things on two
+machines. The backup and sync file therefore name a session by its `sid` (the real conversation id),
+and the importing side looks up its own row number from the `sid`. The same applies to
+`summary_node`, which is stored as the note's id, not a row number.
+
+### Compact rows in JSON
+An event is a short array `[sid, note, kind, n, first, last]` and the file puts one per line, instead
+of an indented object per row (about 8 lines each). Same data, a fraction of the size, and git diffs
+stay readable. Sync also decides what is worth pushing: the ever-changing recall events and the
+`ended` time don't trigger an upload by themselves; a daily full push still carries them.

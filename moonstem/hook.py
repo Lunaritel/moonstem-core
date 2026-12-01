@@ -30,9 +30,9 @@ awesome perfect good sounds thanks thank thx ty np continue go ahead proceed nex
 lol lmao haha hmm hm wait idk please pls yah bet word true agreed lets let love""".split())
 
 
-def build_context(prompt: str, path=None, vault=None) -> str | None:
+def build_context(prompt: str, path=None, vault=None, project: str | None = None) -> str | None:
     """The memory block for a message, or None when there's nothing worth attaching."""
-    block, relevance = candidate(prompt, path, vault)
+    block, relevance = candidate(prompt, path, vault, project)
     return block if block and relevance >= HOOK_MIN else None
 
 
@@ -76,7 +76,7 @@ def hook_output(context: str | None, prompt: str | None = None) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
-def candidate(prompt: str, path=None, vault=None) -> tuple[str | None, float]:
+def candidate(prompt: str, path=None, vault=None, project: str | None = None) -> tuple[str | None, float]:
     """The block the hook *would* attach, plus how relevant its best match is (0..1).
     Kept separate from the threshold so it can be evaluated and tuned.
 
@@ -90,7 +90,7 @@ def candidate(prompt: str, path=None, vault=None) -> tuple[str | None, float]:
     if not any(w not in ACK for w in words):
         return None, 0.0                 # "ok", "yeah sure", "continue": just an acknowledgement
     if vault is not None:
-        return _search(vault, prompt)
+        return _search(vault, prompt, project)
     path = path or default_path()
     if not path.exists():
         return None, 0.0                 # no memory yet: don't create an empty one just to search it
@@ -103,10 +103,10 @@ def candidate(prompt: str, path=None, vault=None) -> tuple[str | None, float]:
         Vault(path).close()
         reader = Vault(path, readonly=True, lite=True)
     with reader as v:
-        return _search(v, prompt)
+        return _search(v, prompt, project)
 
 
-def _search(v, prompt: str) -> tuple[str | None, float]:
+def _search(v, prompt: str, project: str | None = None) -> tuple[str | None, float]:
     universe, query = "real", prompt[:2000]
     lowered = f" {' '.join(TOKEN.findall(prompt.lower()))} "
     for u in v.universes():              # "in Varn, ..." → search that world instead of real life
@@ -116,13 +116,36 @@ def _search(v, prompt: str) -> tuple[str | None, float]:
             # The name picks the world; it isn't a search word (every note there mentions it).
             query = re.sub(r"\b" + re.escape(name) + r"\b", " ", query, flags=re.IGNORECASE)
             break
-    result = v.recaller.run(query, universe, k=8)
+    result = v.recaller.run(query, universe, k=8, project=project or None)
     if not result["hits"]:
         return None, 0.0
     relevance = result.get("relevance", 0.0)
-    block = v.recaller.pack(result, BUDGET, universe)
+    block = v.recaller.pack(result, BUDGET, universe, project or None)
     return ("Moonstem memory, auto-recalled for this message (use the memory_* tools for more, "
             "or to save anything new):" + chr(10) + block), relevance
+
+
+_RECALLED_ID = re.compile(r"\[id:([0-9a-f]{12})")
+
+
+def hook_project(data: dict) -> str:
+    """The project this message was typed in: an explicit "project", else the folder name of "cwd"."""
+    from .sessions import project_name
+    return str(data.get("project") or "") or project_name(data.get("cwd") or "")
+
+
+def note_recall(data: dict, context: str | None, directory=None) -> bool:
+    """Leave a line in the recall spool saying which notes this message got (the Stop hook files it
+    into the database later: this hook never writes there). Never raises."""
+    try:
+        sid = data.get("session_id") or ""
+        ids = _RECALLED_ID.findall((context or "").split("More (open with get)")[0])  # pointers don't count
+        if not sid or not ids:
+            return False
+        from .sessions import spool_recall
+        return spool_recall(directory or default_path().parent, str(sid), ids)
+    except Exception:
+        return False
 
 
 def main() -> int:
@@ -131,7 +154,9 @@ def main() -> int:
         raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")   # -sig: tolerate a BOM
         data = json.loads(raw or "{}")
         prompt = data.get("prompt", "")
-        out = hook_output(build_context(prompt), prompt)
+        context = build_context(prompt, project=hook_project(data))
+        out = hook_output(context, prompt)
+        note_recall(data, context)
         if out:
             sys.stdout.reconfigure(encoding="utf-8")
             sys.stdout.write(out)

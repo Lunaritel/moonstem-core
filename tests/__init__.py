@@ -14,3 +14,7 @@ os.environ["MOONSTEM_DB"] = os.path.join(_SAFE, "default", "moonstem.db")
 os.environ["MOONSTEM_BACKUP_DIR"] = os.path.join(_SAFE, "backups")
 os.environ["MOONSTEM_SYNC_DIR"] = os.path.join(_SAFE, "sync")
 os.environ["MOONSTEM_NO_AUTO_UPDATE"] = "1"
+# Subprocesses (`python -m moonstem ...`, daemons) must run THIS checkout, not whichever copy is
+# installed: otherwise a branch with a newer schema is tested against the live code.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (_ROOT, os.environ.get("PYTHONPATH")) if p)

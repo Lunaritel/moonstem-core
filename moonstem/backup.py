@@ -1,7 +1,9 @@
 """Backups: the whole memory as one readable JSON file, and restoring from it.
 
 What's in a backup (the "source of truth"): universes, spaces, notes (with keywords), links,
-learned associations, and the names you or Claude gave to clusters.
+learned associations, the names you or Claude gave to clusters, and (Phase 11) the sessions and
+their per-note events. Sessions are keyed by their sid, never by this computer's row numbers.
+Older backups without sessions still restore.
 What's NOT (it's derived: rebuilt from the notes on restore): meaning-vectors, the clusters
 themselves, the search index. Also not the undo history: a restored memory starts fresh.
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -34,6 +37,97 @@ def _rows(conn, sql: str) -> list[dict]:
     return [dict(r) for r in conn.execute(sql)]
 
 
+SESSION_COLS = ("sid", "source", "project", "title", "started", "ended", "summary_node", "summary", "inferred")
+COMPACT_KEYS = ("sessions", "session_events")      # written one row per line (the file stays small and diff-able)
+
+
+def dumps(data: dict) -> str:
+    """JSON text: indented like before, except the long session lists, which get one compact row per line."""
+    rest = {k: v for k, v in data.items() if k not in COMPACT_KEYS}
+    text = json.dumps(rest, ensure_ascii=False, indent=1)
+    extra = [k for k in COMPACT_KEYS if k in data]
+    if not extra or not text.endswith("\n}"):
+        return json.dumps(data, ensure_ascii=False, indent=1)
+    parts = []
+    for k in extra:
+        rows = ",\n".join("  " + json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in data[k])
+        parts.append(f' "{k}": [\n{rows}\n ]' if rows else f' "{k}": []')
+    return text[:-2] + ",\n" + ",\n".join(parts) + "\n}"
+
+
+def export_sessions(conn) -> tuple[list[dict], list[list]]:
+    """Sessions (without this computer's private reading position) and events as compact arrays."""
+    sessions = _rows(conn, f"SELECT {', '.join(SESSION_COLS)} FROM sessions ORDER BY sid")
+    events = [[r[0], r[1], r[2], r[3], r[4], r[5]] for r in conn.execute(
+        "SELECT s.sid, e.node_id, e.kind, e.n, e.first, e.last FROM session_events e "
+        "JOIN sessions s ON s.id = e.session ORDER BY s.sid, e.node_id, e.kind")]
+    return sessions, events
+
+
+def _int(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("not a number")
+    if not -2**62 < v < 2**62:                          # SQLite integers are 64-bit
+        raise ValueError("number out of range")
+    return int(v)
+
+
+def clean_sessions(sessions, events) -> tuple[list[dict], list[list]]:
+    """Keep only well-formed session rows and event arrays (anything else, from a damaged or hand-edited
+    file, is skipped rather than allowed to crash a restore or a sync)."""
+    good, ok = [], set()
+    for r in sessions if isinstance(sessions, list) else []:
+        try:
+            sid = r["sid"]
+            if not isinstance(sid, str) or not sid:
+                continue
+            text = lambda k: r.get(k) if isinstance(r.get(k), str) else ""
+            opt = lambda k: r.get(k) if isinstance(r.get(k), str) and r.get(k) else None
+            good.append({"sid": sid, "source": text("source"), "project": text("project"), "title": text("title"),
+                         "started": _int(r["started"]), "ended": _int(r["ended"]), "summary_node": opt("summary_node"),
+                         "summary": opt("summary"), "inferred": 1 if r.get("inferred") else 0})
+            ok.add(sid)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            continue
+    evs = []
+    for e in events if isinstance(events, list) else []:
+        try:
+            sid, node, kind, n, first, last = e
+            if not (isinstance(sid, str) and isinstance(node, str) and sid in ok):
+                continue
+            kind, n, first, last = _int(kind), _int(n), _int(first), _int(last)
+            if 0 <= kind <= 3 and n >= 1:
+                evs.append([sid, node, kind, n, first, last])
+        except (TypeError, ValueError):
+            continue
+    return good, evs
+
+
+def import_sessions(conn, sessions, events) -> tuple[int, int]:
+    """Add sessions and events from a backup (bad or dangling rows are skipped). Returns (sessions, events) added."""
+    notes = {r[0] for r in conn.execute("SELECT id FROM nodes")}
+    sessions, events = clean_sessions(sessions, events)
+    ids, n_s, n_e = {}, 0, 0
+    for r in sessions:
+        row = [r[c] for c in SESSION_COLS]
+        if row[6] not in notes:
+            row[6] = None
+        try:
+            n_s += conn.execute(f"INSERT OR IGNORE INTO sessions({', '.join(SESSION_COLS)}) "
+                                f"VALUES ({', '.join('?' * len(SESSION_COLS))})", row).rowcount
+            ids[row[0]] = conn.execute("SELECT id FROM sessions WHERE sid = ?", (row[0],)).fetchone()[0]
+        except sqlite3.Error:
+            continue
+    for sid, node, kind, n, first, last in events:
+        if sid in ids and node in notes:
+            try:
+                n_e += conn.execute("INSERT OR IGNORE INTO session_events(session, node_id, kind, n, first, last) "
+                                    "VALUES (?,?,?,?,?,?)", (ids[sid], node, kind, n, first, last)).rowcount
+            except sqlite3.Error:
+                continue
+    return n_s, n_e
+
+
 def export(vault) -> dict:
     conn = vault.db
     clusters = []
@@ -41,6 +135,7 @@ def export(vault) -> dict:
         members = [r[0] for r in conn.execute(
             "SELECT node_id FROM memberships WHERE cluster_id = ? AND is_primary = 1", (c["id"],))]
         clusters.append({"universe": c["universe"], "level": c["level"], "name": c["name"], "members": members})
+    sessions, events = export_sessions(conn)
     return {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
@@ -52,6 +147,8 @@ def export(vault) -> dict:
         "edges": _rows(conn, f"SELECT {', '.join(_db.EDGE_COLS)} FROM edges ORDER BY src, dst, rel"),
         "associations": _rows(conn, "SELECT a, b, strength, uses, updated FROM associations ORDER BY a, b"),
         "named_clusters": clusters,
+        "sessions": sessions,
+        "session_events": events,
     }
 
 
@@ -60,7 +157,7 @@ def write(vault, path: str | Path | None = None) -> Path:
     path = Path(path) if path else backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(export(vault), ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.write_text(dumps(export(vault)), encoding="utf-8")
     tmp.replace(path)
     return path
 
@@ -79,6 +176,9 @@ def _validate(data, path) -> None:
     for key in ("universes", "spaces", "nodes", "edges", "associations"):
         if not isinstance(data.get(key), list):
             raise MoonstemError(f"{path} is damaged: no '{key}' list")
+    for key in COMPACT_KEYS:                            # optional (older backups have none), but must be lists
+        if key in data and not isinstance(data[key], list):
+            raise MoonstemError(f"{path} is damaged: '{key}' isn't a list")
 
 
 def _sidecars(path: Path) -> list[Path]:
@@ -139,6 +239,7 @@ def restore(path: str | Path, target: str | Path | None = None, *, force: bool =
                         cols = list(r)
                         conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                                      [r[c] for c in cols])
+                import_sessions(conn, data.get("sessions"), data.get("session_events"))
                 v.refresh_embeddings()
             v.consolidate()
             renamed = _reapply_cluster_names(v, data.get("named_clusters", []))

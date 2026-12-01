@@ -132,7 +132,8 @@ class McpToolsTest(unittest.TestCase):
         self.assertEqual(names, {"memory_context", "memory_get", "memory_remember", "memory_update", "memory_merge",
                                  "memory_forget", "memory_link", "memory_undo", "memory_overview",
                                  "memory_rename_cluster", "memory_universe",
-                             "memory_remember_many", "memory_get_many", "memory_list"})
+                                 "memory_remember_many", "memory_get_many", "memory_list",
+                                 "memory_session_summary", "memory_sessions", "memory_session_get"})
 
     def test_remember_get_context_flow(self):
         a = self.call("memory_remember", title="Mitochondria", body="Makes ATP for the cell. #biology", space="school")
@@ -166,32 +167,32 @@ class McpToolsTest(unittest.TestCase):
 
 
 class InstallerTest(unittest.TestCase):
-    ORCA = {"hooks": {
-        "SessionStart": [{"hooks": [{"type": "command", "command": "C:/orca/orca-agent-hook.exe claude", "timeout": 10}]}],
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "C:/orca/orca-agent-hook.exe claude", "timeout": 10}]}],
+    OTHER = {"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "C:/otherapp/otherapp-agent-hook.exe claude", "timeout": 10}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "C:/otherapp/otherapp-agent-hook.exe claude", "timeout": 10}]}],
     }, "theme": "dark"}
 
     def test_adds_without_touching_existing_hooks(self):
-        s = copy.deepcopy(self.ORCA)
+        s = copy.deepcopy(self.OTHER)
         self.assertTrue(add_hook(s, f'"py" {HOOK_MARK}'))
         ups = s["hooks"]["UserPromptSubmit"]
         self.assertEqual(len(ups), 2)
-        self.assertEqual(ups[0], self.ORCA["hooks"]["UserPromptSubmit"][0])   # Orca's hook untouched
-        self.assertEqual(s["hooks"]["SessionStart"], self.ORCA["hooks"]["SessionStart"])
+        self.assertEqual(ups[0], self.OTHER["hooks"]["UserPromptSubmit"][0])   # OtherApp's hook untouched
+        self.assertEqual(s["hooks"]["SessionStart"], self.OTHER["hooks"]["SessionStart"])
         self.assertEqual(s["theme"], "dark")
 
     def test_idempotent_and_updates_path(self):
-        s = copy.deepcopy(self.ORCA)
+        s = copy.deepcopy(self.OTHER)
         add_hook(s, f'"py" {HOOK_MARK}')
         self.assertFalse(add_hook(s, f'"py" {HOOK_MARK}'))            # second install: no change
         self.assertTrue(add_hook(s, f'"newpy" {HOOK_MARK}'))         # Python moved: updated in place
         self.assertEqual(len(s["hooks"]["UserPromptSubmit"]), 2)
 
     def test_uninstall_removes_only_ours(self):
-        s = copy.deepcopy(self.ORCA)
+        s = copy.deepcopy(self.OTHER)
         add_hook(s, f'"py" {HOOK_MARK}')
         self.assertTrue(remove_hook(s))
-        self.assertEqual(s, self.ORCA)
+        self.assertEqual(s, self.OTHER)
         self.assertFalse(remove_hook(s))
         self.assertFalse(remove_hook({}))                            # no hooks at all: fine
 

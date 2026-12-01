@@ -47,6 +47,7 @@ COMBINE = "max"             # a note keeps its strongest incoming flow ("sum" le
 FRONTIER_MAX = 100          # only the 100 most active notes spread further (keeps it fast)
 # ④ ranking
 IMPORTANCE_W, USAGE_W, RECENCY_W, STUB_PENALTY = 0.10, 0.03, 0.05, 0.25
+PROJECT_W = 0.05            # small nudge for notes first written in the project you're working in
 TAIL_CUTOFF = 0.4           # drop results scoring under 40% of the best one: filler wastes tokens
 RECENCY_HALF_LIFE_DAYS = 30
 # learning from use
@@ -162,8 +163,22 @@ class Recaller:
         return {ids[i]: float(sims[i]) for i in top}
 
     # ------------------------------------------------------------------ ② – ④
+    def origins(self, ids) -> dict[str, str]:
+        """{note id: project of the session that created it}, for the notes where that is known.
+        One query per 400 ids (the first creation counts)."""
+        ids = list(dict.fromkeys(ids))
+        out: dict[str, str] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for r in self.db.execute(
+                    f"SELECT e.node_id, s.project FROM session_events e JOIN sessions s ON s.id = e.session "
+                    f"WHERE e.kind = 0 AND s.project != '' AND e.node_id IN ({','.join('?' * len(chunk))}) "
+                    f"ORDER BY e.first DESC", chunk):
+                out[r[0]] = r[1]                     # oldest creation wins (rows come newest first)
+        return out
+
     def run(self, query: str, universe: str, *, k: int = 10, hops: int = HOPS,
-            space: str | None = None) -> dict:
+            space: str | None = None, project: str | None = None) -> dict:
         qvec = self.sim.query_vector(query)
         empty = {"hits": [], "route": [], "confident": False}
         if not qvec:
@@ -236,14 +251,16 @@ class Recaller:
             return {**empty, "route": paths}
 
         act = self._spread(seeds, universe, hops, why)
-        hits = self._rank(act, why, k, space)
+        origin: dict[str, str] = {}
+        hits = self._rank(act, why, k, space, project, origin)
         now = time.time()
         if not self.v.readonly:   # the per-message hook reads only: it must not skew usage counts
             with self.db:
                 self.db.executemany("UPDATE nodes SET hits = hits + 1, accessed = ? WHERE id = ?",
                                     [(now, h.node.id) for h in hits])
             self.last = {"at": now, "ids": {h.node.id for h in hits}, "used": set()}
-        return {"hits": hits, "route": paths, "confident": True, "relevance": round(best, 3)}
+        return {"hits": hits, "route": paths, "confident": True, "relevance": round(best, 3),
+                "origin": origin if project else None}
 
     def _spread(self, seeds: dict[str, float], universe: str, hops: int, why) -> dict[str, float]:
         """Spreading activation: each active note passes energy × link weight × DECAY to its neighbours."""
@@ -289,9 +306,13 @@ class Recaller:
             frontier = {b: g for b, g in nxt.items() if g >= 0.01}
         return act
 
-    def _rank(self, act: dict[str, float], why, k: int, space: str | None) -> list[Hit]:
+    def _rank(self, act: dict[str, float], why, k: int, space: str | None, project: str | None = None,
+              origin: dict | None = None) -> list[Hit]:
         # Score with a few small columns first; load full notes only for the winners.
         top = sorted(act, key=act.get, reverse=True)[:300]
+        here = self.origins(top) if project else {}        # one batched lookup per run
+        if origin is not None:
+            origin.update(here)
         ph = ",".join("?" * len(top))
         now = time.time()
         scored = []
@@ -303,6 +324,7 @@ class Recaller:
                      + IMPORTANCE_W * r["importance"]
                      + USAGE_W * math.log1p(r["hits"])
                      + RECENCY_W * 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+                     + (PROJECT_W if project and here.get(r["id"]) == project else 0.0)
                      - (STUB_PENALTY if r["kind"] == "stub" else 0))
             scored.append((score, r["id"]))
         scored.sort(reverse=True)
@@ -324,8 +346,14 @@ class Recaller:
         return hits
 
     # ------------------------------------------------------------------ ⑤ pack
-    def pack(self, result: dict, budget: int, universe: str) -> str:
+    def pack(self, result: dict, budget: int, universe: str, project: str | None = None) -> str:
         hits = result["hits"]
+        result["packed"] = packed = []        # ids actually handed out (full, summary, title or "More")
+        origin = result.get("origin")             # known already when the run was given a project
+        if not project and budget < 500:
+            origin = {}                           # a small budget with no current project: labels aren't worth the tokens
+        elif origin is None:
+            origin = self.origins([h.node.id for h in hits]) if hits else {}
         if not hits:
             where = f" (closest topics: {'; '.join(result['route'])})" if result["route"] else ""
             return (f"(No memories about this in '{universe}'{where}. If the user tells you, "
@@ -339,7 +367,11 @@ class Recaller:
             n = h.node
             # The date lets Claude judge staleness ("test on Friday": which Friday?).
             day = time.strftime("%Y-%m-%d", time.localtime(n.updated))
-            head = f"## {n.title} [id:{n.id}{', ' + n.space if n.space else ''}, {day}]"
+            came = origin.get(n.id)               # shown only for notes from a different project than this one
+            if came == "scratch":                 # the desktop app's scratch folders: not a real project
+                came = None
+            head = (f"## {n.title} [id:{n.id}{', ' + n.space if n.space else ''}, {day}"
+                    f"{', ' + came if came and came != (project or '') else ''}]")
             options = []
             if i < 3 and n.body and n.body.strip() != n.summary.strip():
                 options.append(f"{head}\n{n.body.strip()}")
@@ -349,6 +381,7 @@ class Recaller:
                 if used + cost <= budget:
                     out.append(chunk)
                     used += cost
+                    packed.append(n.id)
                     break
             else:
                 left_over.append(h)
@@ -359,7 +392,7 @@ class Recaller:
                 candidate = more + (", " if not more.endswith(": ") else "") + item
                 if used + est_tokens(candidate) + 1 > budget:
                     break
-                more = candidate
+                more = candidate                   # pointers only: not recorded as recalled
             if not more.endswith(": "):
                 out.append(more)
         return "\n\n".join(out)

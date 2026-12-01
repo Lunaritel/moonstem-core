@@ -2,7 +2,7 @@
 
 install:
   1. backs up ~/.claude/settings.json, then ADDS the auto-recall hook (UserPromptSubmit),
-     leaving every existing hook (e.g. Orca's) untouched
+     leaving every existing hook (e.g. OtherApp's) untouched
   2. registers the MCP server for all projects: claude mcp add moonstem -s user -- <python> -m moonstem mcp
   3. creates the memory database if it doesn't exist yet
 uninstall: removes exactly those two things. Your memory database is kept.
@@ -19,6 +19,7 @@ from pathlib import Path
 
 HOOK_MARK = "-m moonstem hook"        # how we recognise our own hook entry
 STOP_MARK = "-m moonstem stop-hook"   # ...and our Stop hook (saves each exchange worth keeping)
+END_MARK = "-m moonstem session-end"  # ...and our SessionEnd hook (a fallback summary for the session)
 SERVER_NAME = "moonstem"
 
 
@@ -51,7 +52,12 @@ def stop_command() -> str:
     return f'"{python_exe()}" {STOP_MARK}'
 
 
-def add_hook(settings: dict, command: str, event: str = "UserPromptSubmit", mark: str = HOOK_MARK) -> bool:
+def end_command() -> str:
+    return f'"{python_exe()}" {END_MARK}'
+
+
+def add_hook(settings: dict, command: str, event: str = "UserPromptSubmit", mark: str = HOOK_MARK,
+             timeout: int = 10) -> bool:
     """Add our hook for an event if it isn't there. Returns True if settings changed."""
     groups = settings.setdefault("hooks", {}).setdefault(event, [])
     for group in groups:
@@ -61,7 +67,7 @@ def add_hook(settings: dict, command: str, event: str = "UserPromptSubmit", mark
                     return False
                 h["command"] = command          # same hook, new Python path: update in place
                 return True
-    groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    groups.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
     return True
 
 
@@ -127,19 +133,24 @@ def main(argv: list[str]) -> int:
             token(create=True)                      # the background service's secret key
         added_recall = add_hook(settings, hook_command())
         added_stop = add_hook(settings, stop_command(), "Stop", STOP_MARK)
+        added_end = add_hook(settings, end_command(), "SessionEnd", END_MARK, timeout=5)
         if dry:
+            if added_end:
+                say(f"would add SessionEnd hook: {end_command()}")
             if added_recall:
                 say(f"would add hook: {hook_command()}")
             if added_stop:
                 say(f"would add Stop hook: {stop_command()}")
-        elif added_recall or added_stop:
+        elif added_recall or added_stop or added_end:
             b = _backup(path)
             _save(path, settings)
             if added_recall:
                 say(f"✓ auto-recall hook added to {path}" + (f" (backup: {b.name})" if b else ""))
             if added_stop:
                 say("✓ save check added: after each reply, anything worth keeping gets saved")
-        if not added_recall and not added_stop:
+            if added_end:
+                say("✓ session summary added: when a session ends, a short summary is filed")
+        if not (added_recall or added_stop or added_end):
             say("✓ hooks already installed")
 
         if dry:
@@ -195,8 +206,9 @@ def main(argv: list[str]) -> int:
             from . import desktop
             desktop.uninstall(say)
         removed_stop = remove_hook(settings, "Stop", STOP_MARK)
+        removed_end = remove_hook(settings, "SessionEnd", END_MARK)
         removed_recall = remove_hook(settings)
-        if removed_stop or removed_recall:
+        if removed_stop or removed_recall or removed_end:
             if not dry:
                 _backup(path)
                 _save(path, settings)
@@ -204,6 +216,8 @@ def main(argv: list[str]) -> int:
                 say("✓ auto-recall hook removed")
             if removed_stop:
                 say("✓ save check removed")
+            if removed_end:
+                say("✓ session summary hook removed")
         else:
             say("✓ no Moonstem hook found")
         if not dry and _claude("mcp", "get", SERVER_NAME).returncode == 0:

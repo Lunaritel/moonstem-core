@@ -18,8 +18,17 @@ from pathlib import Path
 
 NAME = "Moonstem Studio"
 SIZES = (16, 24, 32, 48, 64, 256)
-GOLD = (243, 210, 122)       # moonlight, the Studio's data hue
-TILE = (11, 12, 14)          # the night ground
+GOLD = (243, 210, 122)       # moonlight, the Studio's highlight
+TILE_TOP = (40, 45, 70)      # the tile is a night sky: cool slate with a hint of periwinkle at the top...
+TILE_BOTTOM = (8, 9, 14)     # ...fading to near-black at the bottom
+STAR = (200, 210, 255)       # faint periwinkle stars (drawn only at 32 px and up, where they read as stars)
+_STARS = [(4.6, 5.0, 0.55), (27.4, 24.5, 0.6), (5.6, 21.0, 0.45), (27.0, 3.8, 0.45), (21.5, 28.5, 0.4)]
+_SPARKLE = (23.6, 9.2, 2.7)  # a small gold four-point star inside the crescent (24 px and up)
+
+
+def tile_rgb(t: float) -> tuple[int, int, int]:
+    """The tile colour at height t (0 = top, 1 = bottom)."""
+    return tuple(round(TILE_TOP[i] * (1 - t) + TILE_BOTTOM[i] * t) for i in range(3))
 
 
 # ------------------------------------------------------------------------------- drawing the mark
@@ -43,6 +52,16 @@ def _mark_coverage(x: float, y: float) -> tuple[float, float]:
     return (1.0 if (crescent or stem or root) else 0.0), 0.0
 
 
+def _sparkle(x: float, y: float) -> bool:
+    """Inside a four-point star (an astroid: |dx|^0.5 + |dy|^0.5 <= r^0.5)."""
+    cx, cy, r = _SPARKLE
+    return abs(x - cx) ** 0.5 + abs(y - cy) ** 0.5 <= r ** 0.5
+
+
+def _star(x: float, y: float) -> bool:
+    return any((x - sx) ** 2 + (y - sy) ** 2 <= sr ** 2 for sx, sy, sr in _STARS)
+
+
 def _rounded_tile(x: float, y: float, size: float, radius: float) -> bool:
     cx = min(max(x, radius), size - radius)
     cy = min(max(y, radius), size - radius)
@@ -50,29 +69,36 @@ def _rounded_tile(x: float, y: float, size: float, radius: float) -> bool:
 
 
 def render(size: int, samples: int = 4) -> bytes:
-    """RGBA pixels of the app icon at `size`: the gold mark on a dark rounded tile."""
+    """RGBA pixels of the app icon at `size`: the gold mark on a slate-to-black rounded tile, with a
+    gold sparkle (24 px and up) and a few faint stars (32 px and up) where there's room for them."""
     out = bytearray()
     radius = size * 0.22
     scale = 32 / (size * 0.80)                 # the mark fills 80% of the tile
     offset = size * 0.10
     for py in range(size):
         for px in range(size):
-            tile = gold = 0.0
+            tile = gold = star = 0.0
             for sy in range(samples):
                 for sx in range(samples):
                     x, y = px + (sx + 0.5) / samples, py + (sy + 0.5) / samples
                     if not _rounded_tile(x, y, size, radius):
                         continue
                     tile += 1
-                    g, hole = _mark_coverage((x - offset) * scale, (y - offset) * scale)
+                    mx, my = (x - offset) * scale, (y - offset) * scale
+                    g, hole = _mark_coverage(mx, my)
+                    if not g and size >= 24 and _sparkle(mx, my):
+                        g = 1.0
                     gold += g if not hole else 0
+                    if not g and size >= 32 and _star(mx, my):
+                        star += 1
             n = samples * samples
-            a, g = tile / n, gold / n
+            a, g, s = tile / n, gold / n, star / n
             if a == 0:
                 out += b"\0\0\0\0"
                 continue
-            mix = g / a                            # share of the visible tile that is gold
-            rgb = [round(TILE[i] * (1 - mix) + GOLD[i] * mix) for i in range(3)]
+            mix, smix = g / a, s / a               # shares of the visible tile that are gold / star
+            base = tile_rgb((py + 0.5) / size)
+            rgb = [round(base[i] * (1 - mix - smix) + GOLD[i] * mix + STAR[i] * smix) for i in range(3)]
             out += bytes(rgb + [round(a * 255)])
     return bytes(out)
 

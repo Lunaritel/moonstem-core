@@ -83,16 +83,97 @@ def main() -> int:
     t0 = time.time()
     try:
         raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
-        out = decide(json.loads(raw or "{}"))
+        data = json.loads(raw or "{}")
+        out = decide(data)
         if out:
             sys.stdout.reconfigure(encoding="utf-8")
             sys.stdout.write(json.dumps(out, ensure_ascii=False))
             sys.stdout.flush()
     except Exception:                    # never stop Claude from finishing because of us
+        _log_error("stop", t0)
+        return 0
+    try:
+        record_session(data)
+    except Exception:
+        _log_error("stop/session", t0)
+    return 0
+
+
+def _connect_current():
+    """A connection to the existing, current-schema database, or None. Never creates or migrates
+    one: a hook must not touch a memory file it didn't find ready."""
+    import sqlite3
+    from .db import SCHEMA_VERSION, connect, default_path
+    path = default_path()
+    if not path.is_file():
+        return None
+    probe = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        if probe.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            return None
+    finally:
+        probe.close()
+    return connect(path, timeout=1)
+
+
+def record_session(data: dict) -> dict:
+    """Learn which session this is and which notes it saved (sessions, Phase 11), and file the
+    recall spool the per-message hook left (which notes were attached to which session)."""
+    from .sessions import ingest, ingest_spool
+    if not data.get("session_id"):
+        return {}
+    conn = _connect_current()
+    if conn is None:
+        return {}
+    try:
+        out = ingest(conn, data)
         try:
             from .db import default_path
-            with open(default_path().parent / "hook.log", "a", encoding="utf-8") as f:
-                f.write(f"--- stop {time.ctime()} ({time.time() - t0:.2f}s)\n{traceback.format_exc()}\n")
+            n = ingest_spool(conn, default_path().parent)
+            if n:
+                out = {**out, "recalled": n}
         except Exception:
-            pass
+            _log_error("stop/spool", time.time())     # recall events are a bonus: never fail the hook
+        return out
+    finally:
+        conn.close()
+
+
+def session_end(data: dict) -> bool:
+    """Claude Code's SessionEnd hook: file the rest of the conversation, then give the session an
+    automatic summary if Claude wrote none. True if a summary was written."""
+    from .sessions import finish
+    sid = data.get("session_id")
+    if not sid:
+        return False
+    try:
+        record_session(data)
+    except Exception:
+        _log_error("session-end/record", time.time())     # the summary below is still worth writing
+    conn = _connect_current()
+    if conn is None:
+        return False
+    try:
+        tp = data.get("transcript_path")
+        return finish(conn, sid, Path(tp) if tp else None)
+    finally:
+        conn.close()
+
+
+def end_main() -> int:
+    t0 = time.time()
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+        session_end(json.loads(raw or "{}"))
+    except Exception:
+        _log_error("session-end", t0)
     return 0
+
+
+def _log_error(where: str, t0: float) -> None:
+    try:
+        from .db import default_path
+        with open(default_path().parent / "hook.log", "a", encoding="utf-8") as f:
+            f.write(f"--- {where} {time.ctime()} ({time.time() - t0:.2f}s)\n{traceback.format_exc()}\n")
+    except Exception:
+        pass

@@ -3,8 +3,6 @@
 A self-organising memory network for AI. The AI stores small linked pieces of knowledge.
 Cheap code-based search hands back only the context it needs, so it spends almost no tokens.
 
-> Public copy of the core engine and Studio map. Built with AI coding agents (Claude Code): I designed it, directed the agents, and tested it (168 automated tests).
-
 - Plan and status: [`docs/PLAN.md`](docs/PLAN.md)
 - Concepts explained: [`docs/LEARN.md`](docs/LEARN.md)
 

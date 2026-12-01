@@ -17,7 +17,9 @@ logs what is needed to reverse it. undo() reverses a whole batch, newest step fi
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from datetime import datetime
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,6 +29,7 @@ from . import clusters as _clusters
 from . import db as _db
 from . import recall as _recall
 from . import semantic as _semantic
+from . import sessions as _sessions
 from .models import Edge, Hit, Node
 from .guard import find_secret
 from .similarity import Similarity
@@ -47,6 +50,7 @@ AUTO_LINK_MAX = 5        # at most this many auto-links per note
 NEAR_DUPLICATE = 0.85    # similarity at which the AI is warned "this looks like a duplicate"
 MAX_VERSIONS = 20        # history kept per note (in actions); older entries are dropped
 WIKILINK_WEIGHT = 0.8
+SUMMARY_EDGE_W = 0.2     # a session summary points weakly at the notes its session wrote
 
 
 class MoonstemError(Exception):
@@ -81,12 +85,20 @@ class Vault:
         self.readonly = readonly
         self.lite = lite          # hook mode: meaning search without numpy, on a short list only
         self.db = _db.connect(path, readonly=readonly)
-        self.session = os.urandom(4).hex()   # tags this process's changes, for session-scoped undo
+        self.session = os.urandom(8).hex()   # tags this process's changes, for session-scoped undo
         self.sim = Similarity(self.db)
         self.recaller = _recall.Recaller(self)
         self._batch: int | None = None
         self._touched: set[str] = set()
         self._defer_consolidate = False       # remember_many re-sorts sections once, at the end
+        # Sessions (Phase 11): this process's writes are recorded under a process session until the
+        # Stop hook learns the real one. The MCP server fills in source/project at start.
+        self.session_info = {"source": "", "project": "", "title": ""}
+        self._psid = "p:" + self.session
+        self._prow: int | None = None
+        self._plast = 0
+        self._events: list[tuple[str, int]] = []
+        self._summary_node: str | None = None     # this process's session summary note (see session_summary)
         if seed and not readonly and not self.db.execute("SELECT 1 FROM universes").fetchone():
             self.create_universe("real", kind="real", description="Your actual life")
             for name, desc in DEFAULT_SPACES.items():
@@ -245,6 +257,7 @@ class Vault:
         if touch:
             with self.db:
                 self.db.execute("UPDATE nodes SET hits = hits + 1, accessed = ? WHERE id = ?", (time.time(), node_id))
+                self._record([(node_id, _sessions.OPENED)])
             self.recaller.note_used(node_id)   # opened after a recall → learn which notes go together
         return node
 
@@ -328,6 +341,7 @@ class Vault:
                 "kind": drop["kind"] if keep["kind"] == "stub" else keep["kind"],
             }
             self._p_update(keep_id, changes)
+            self._guarded(lambda: _sessions.move_events(self.db, drop_id, keep_id))   # the kept note inherits the dropped one's trail
             self._p_delete(drop_id)
             self._sync_wikilinks(keep_id)
             self._relink(keep_id)
@@ -431,15 +445,19 @@ class Vault:
                                     space=self._space(self._universe(universe), space))["hits"]
 
     def context(self, query: str, *, budget: int = 1500, universe: str = "real", k: int = 15,
-                space: str | None = None) -> str:
+                space: str | None = None, record: bool = False) -> str:
         """Prompt-ready memory about `query` that never exceeds `budget` tokens (estimated).
 
         The best notes come in full, the rest as summaries or titles, then a "More" list of ids
         to open with get() if needed. Ask for a bigger budget for big tasks.
         """
         universe = self._universe(universe)
-        result = self.recaller.run(query, universe, k=k, space=self._space(universe, space))
-        return self.recaller.pack(result, budget, universe)
+        project = self.session_info.get("project") or None
+        result = self.recaller.run(query, universe, k=k, space=self._space(universe, space), project=project)
+        text = self.recaller.pack(result, budget, universe, project)
+        if record:                         # the MCP server: remember which notes this session was shown
+            self.record_recalled(result.get("packed", ()))
+        return text
 
     def reinforce(self, node_ids: list[str]) -> int:
         """Tell Moonstem these notes were useful together; their learned tie gets a bit stronger."""
@@ -619,6 +637,8 @@ class Vault:
     def compact(self) -> dict:
         """Give unused space back to the disk and fold the write-ahead log into the main file."""
         before = self.size()["bytes"]
+        with self.db:
+            _sessions.prune(self.db)
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.db.execute("VACUUM")
         return {"before": before, "after": self.size()["bytes"]}
@@ -703,13 +723,16 @@ class Vault:
             return
         self._batch = self.db.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
         self._touched = set()
+        self._events = []
         try:
             with self.db:
                 yield
                 self._prune(self._touched)
                 self.refresh_embeddings(self._touched)
+                self._record(self._events)
         finally:
             self._batch = None
+            self._events = []
             self.sim.invalidate()
 
     def _p_create(self, *, universe: str, space, kind, title, summary, body, tags, source, importance,
@@ -720,6 +743,7 @@ class Vault:
             " created, updated, accessed, keywords) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (nid, universe, space, kind, title, summary, body, tags, source, importance, now, now, now, keywords))
         self._log("create", nid, {"title": title})
+        self._events.append((nid, _sessions.CREATED))
         return nid
 
     def _p_update(self, nid: str, changes: dict) -> None:
@@ -728,6 +752,142 @@ class Vault:
         self.db.execute(f"UPDATE nodes SET {sets}, updated = ?, version = version + 1 WHERE id = ?",
                         (*changes.values(), time.time(), nid))
         self._log("update", nid, {"before": dict(before)})
+        filled = before["kind"] == "stub" and changes.get("kind", "stub") != "stub"   # a placeholder got its content
+        self._events.append((nid, _sessions.CREATED if filled else _sessions.EDITED))
+
+    # ============================================================ sessions (Phase 11)
+    def _guarded(self, fn) -> None:
+        """Run session bookkeeping so that it can never lose the user's save.
+
+        It runs inside a SAVEPOINT: if it fails, only its own writes are rolled back. If SQLite
+        rolled back the whole transaction (the savepoint is gone), the save really was lost, so we
+        re-raise rather than report a save that did not happen."""
+        if self.readonly:
+            return
+        was_in_tx = self.db.in_transaction
+        try:
+            self.db.execute("SAVEPOINT rec")
+            fn()
+            self.db.execute("RELEASE rec")
+        except Exception:
+            try:
+                self.db.execute("ROLLBACK TO rec")
+                self.db.execute("RELEASE rec")
+            except Exception:
+                pass
+            if was_in_tx and not self.db.in_transaction:
+                raise
+
+    def _ensure_psession(self, now: int | None = None) -> int:
+        """This process's session row (created if missing, e.g. after the Stop hook adopted it)."""
+        now = int(now if now is not None else time.time())
+        if self._prow is not None and now - self._plast > _sessions.IDLE_ROLLOVER:
+            self._psid = "p:" + os.urandom(8).hex()           # long quiet gap: a new session begins
+            self._summary_node = None                         # ...with no summary yet
+        info = self.session_info
+        # Always look the row up: the Stop hook may have adopted (deleted) our session meanwhile.
+        self._prow = _sessions.ensure(self.db, self._psid, source=info["source"] or "moonstem",
+                                      project=info["project"], title=info["title"], started=now)
+        self._plast = now
+        return self._prow
+
+    def record_recalled(self, node_ids) -> None:
+        """Note that these notes were handed to the AI as recalled memory (kind 3 events)."""
+        ids = list(dict.fromkeys(node_ids))
+        if ids and not self.readonly:
+            with self.db:
+                self._record([(n, _sessions.RECALLED) for n in ids])
+
+    def _record(self, items) -> None:
+        """Note which notes this process created / edited / opened. Never lets bookkeeping break a save."""
+        items = list(dict.fromkeys(items))                       # one event per note and kind per action
+        created = {n for n, k in items if k == _sessions.CREATED}
+        items = [(n, k) for n, k in items if not (k == _sessions.EDITED and n in created)]
+        if self.readonly or not items:
+            return
+
+        def write():
+            now = int(time.time())
+            self._ensure_psession(now)
+            _sessions.add_events(self.db, self._prow, items, now)
+
+        self._guarded(write)
+
+    def sessions(self, limit: int = 20, project: str | None = None, include_empty: bool = False) -> list[dict]:
+        """Recent sessions, newest first, with how many notes each created and edited."""
+        return _sessions.list_sessions(self.db, limit, project, include_empty)
+
+    def get_session(self, ref: str, limit: int = 50) -> dict:
+        """One session (row id, session id or a unique prefix of it), its summary, the notes it
+        touched and the sessions most like it."""
+        row = _sessions.find(self.db, str(ref))
+        if row is None:
+            raise NotFound(f"no session matches {ref!r}; list them with sessions()")
+        return {**dict(row), "summary_text": _sessions.summary_text(self.db, row),
+                "notes": _sessions.session_notes(self.db, row["id"], limit),
+                "related": self._related(row["id"], 5)}
+
+    def related_sessions(self, ref: str, limit: int = 5) -> list[dict]:
+        """Sessions most like this one (shared notes, same project, close in time), best first."""
+        row = _sessions.find(self.db, str(ref))
+        if row is None:
+            raise NotFound(f"no session matches {ref!r}; list them with sessions()")
+        return self._related(row["id"], limit)
+
+    def _related(self, session_id: int, limit: int) -> list[dict]:
+        return [{"id": r["id"], "sid": r["sid"], "project": r["project"], "title": r["title"],
+                 "started": r["started"], "ended": r["ended"], "score": round(score, 3), "shared": shared}
+                for r, score, shared in _sessions.related(self.db, session_id, limit)]
+
+    def session_summary(self, text: str, ref: str | None = None) -> Node:
+        """Write (or rewrite) the summary note of a session: one per session. Without `ref` it is
+        this process's own session. Links the summary to the notes the session created or edited."""
+        text = (text or "").strip()
+        if not text:
+            raise MoonstemError("summary is required")
+        if self.readonly:
+            raise MoonstemError("this memory is open read-only")
+        _check_secrets(text)
+        with self._op():
+            if ref:
+                row = _sessions.find(self.db, str(ref))
+                if row is None:
+                    raise NotFound(f"no session matches {ref!r}; list them with sessions()")
+                sid = row["id"]
+            else:
+                sid = self._ensure_psession()
+                row = self.db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+            nid = row["summary_node"]
+            if not ref and not nid and self._summary_node:     # the Stop hook may have adopted our session row
+                nid = self._summary_node
+            if nid and not self.db.execute("SELECT 1 FROM nodes WHERE id = ?", (nid,)).fetchone():
+                nid = None                                      # the summary note was forgotten
+            name = next((c for c in (row["title"], row["project"]) if c and not find_secret(c)), "work session")
+            name = _sessions._collapse(name, 60)
+            at = datetime.fromtimestamp(row["started"])
+            title = f"Session: {name} ({at:%b} {at.day})"
+            if nid:
+                node = self.update(nid, title=title, body=text, summary=auto_summary(text))
+            else:
+                node = self.remember(title, text, universe="real", space="projects", kind="session",
+                                     source="claude", importance=0.4)
+                nid = node.id
+            if not ref:
+                self._summary_node = nid
+            targets = [r[0] for r in self.db.execute(
+                "SELECT e.node_id FROM session_events e JOIN nodes n ON n.id = e.node_id "
+                "WHERE e.session = ? AND e.kind IN (0, 1) AND e.node_id != ? AND n.universe = ? "
+                "GROUP BY e.node_id ORDER BY MAX(e.last) DESC LIMIT 20", (sid, nid, node.universe))]
+            for t in targets:
+                if not self._edge(nid, t, "summarizes") and not self._edge(t, nid, "summarizes"):
+                    self._p_link(nid, t, "summarizes", SUMMARY_EDGE_W, "", "manual")
+            self._guarded(lambda: self.db.execute("UPDATE sessions SET summary_node = ? WHERE id = ?", (nid, sid)))
+        return self._node(nid)
+
+    def trail(self, node_id: str) -> list[dict]:
+        """Which sessions created, edited or opened this note, oldest first."""
+        self._row(node_id)
+        return _sessions.node_trail(self.db, node_id)
 
     def _p_delete(self, nid: str) -> None:
         row = self._row(nid)

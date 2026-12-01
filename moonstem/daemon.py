@@ -116,12 +116,15 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length).decode("utf-8-sig", errors="replace") if length else ""
         if self.path == "/hook":
-            from .hook import build_context, hook_output
+            from .hook import build_context, hook_output, hook_project, note_recall
             try:
-                prompt = json.loads(raw or "{}").get("prompt", "")
+                data = json.loads(raw or "{}")
+                prompt = data.get("prompt", "")
                 with self.server.lock:
                     self.server.vault.sim.invalidate()        # notice notes saved by other processes
-                    out = hook_output(build_context(prompt, vault=self.server.vault), prompt)
+                    context = build_context(prompt, vault=self.server.vault, project=hook_project(data))
+                    out = hook_output(context, prompt)
+                note_recall(data, context)                    # a spool file, not the (read-only) database
             except Exception:
                 _log_error()
                 out = ""                                       # never block the user's message
@@ -142,10 +145,37 @@ def _log_error() -> None:
         pass
 
 
+def _daily_sessions(service) -> bool:
+    """Drop old recall events and empty old sessions (sessions.prune). A failure is logged, never raised.
+
+    The service's own connection is read-only, so this opens a short-lived writable one. It never
+    migrates: a file of another schema version is left alone. Returns True if it pruned."""
+    conn = None
+    try:
+        import sqlite3
+        from . import sessions
+        from .db import SCHEMA_VERSION
+        conn = sqlite3.connect(str(service.vault.path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            return False
+        with conn:
+            sessions.prune(conn)
+        return True
+    except Exception:
+        _log_error()
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _watch(service: Service) -> None:
     """Quit when idle too long, when Moonstem's code changed, or when the memory file is gone.
     Also writes the daily automatic backup (checked at most once an hour)."""
     last_backup_check = 0.0
+    last_prune = 0.0
     while True:
         time.sleep(CHECK_EVERY)
         if time.time() - last_backup_check > 3600:
@@ -156,9 +186,17 @@ def _watch(service: Service) -> None:
                     daily(service.vault)
             except Exception:
                 _log_error()
+            if time.time() - last_prune > 86400:
+                last_prune = time.time()
+                _daily_sessions(service)
             try:
                 from .sync import spawn_background
                 spawn_background("auto")          # keeps other computers in step (does nothing unless set up)
+            except Exception:
+                _log_error()
+            try:
+                from .update import spawn_background as spawn_update
+                spawn_update()                    # fetches newer code at most daily (only on a clean main checkout)
             except Exception:
                 _log_error()
         idle = time.time() - service.last > IDLE_SECONDS
