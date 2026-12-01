@@ -26,6 +26,7 @@ class BackupTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.src = self.dir / "src.db"
+        self._saved = os.environ.get("MOONSTEM_BACKUP_DIR")
         os.environ["MOONSTEM_BACKUP_DIR"] = str(self.dir / "backups")
         with Vault(self.src) as v:
             v.create_universe("Varn", description="fantasy world")
@@ -36,7 +37,10 @@ class BackupTest(unittest.TestCase):
             v.reinforce([a.id, c.id])
 
     def tearDown(self):
-        os.environ.pop("MOONSTEM_BACKUP_DIR", None)
+        if self._saved is None:
+            os.environ.pop("MOONSTEM_BACKUP_DIR", None)
+        else:
+            os.environ["MOONSTEM_BACKUP_DIR"] = self._saved
         self.tmp.cleanup()
 
     def test_round_trip_is_identical(self):
@@ -92,6 +96,68 @@ class BackupTest(unittest.TestCase):
         files = sorted(p.name for p in folder.glob("moonstem-*.json"))
         self.assertEqual(len(files), B.KEEP)
         self.assertTrue(any(time.strftime("%Y-%m-%d") in f for f in files))   # newest kept
+
+    def test_prune_rotates_per_type_and_never_deletes_manual_backups(self):
+        folder = B.backup_dir()
+        folder.mkdir(parents=True)
+        names = ([f"moonstem-2026-01-{i + 1:02d}_auto.json" for i in range(20)]
+                 + [f"moonstem-2026-02-{i + 1:02d}_090000_presync.json" for i in range(25)]
+                 + ["moonstem-2026-03-01_090000_prerestore.json"]
+                 + ["moonstem-2025-01-01_120000.json", "moonstem-before-the-move.json"])
+        for n in names:
+            (folder / n).write_text("{}", encoding="utf-8")
+        B.prune(folder)
+        left = sorted(p.name for p in folder.glob("moonstem-*.json"))
+        self.assertEqual(sum(n.endswith("_auto.json") for n in left), B.KEEP)
+        self.assertEqual(sum(n.endswith(B.SAFETY_SUFFIXES) for n in left), B.KEEP_SAFETY)
+        self.assertIn("moonstem-2026-03-01_090000_prerestore.json", left)   # newest safety backups win
+        self.assertIn("moonstem-2025-01-01_120000.json", left)
+        self.assertIn("moonstem-before-the-move.json", left)
+
+    def test_a_manual_backup_from_today_is_not_the_daily_backup(self):
+        folder = B.backup_dir()
+        folder.mkdir(parents=True)
+        (folder / f"moonstem-{time.strftime('%Y-%m-%d')}_101500.json").write_text("{}", encoding="utf-8")
+        with Vault(self.src) as v:
+            self.assertIsNotNone(B.daily(v))
+
+    def test_a_failed_restore_leaves_the_memory_exactly_as_it_was(self):
+        with Vault(self.src) as v:
+            path = B.write(v, self.dir / "b.json")
+        before = snapshot(self.src)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["nodes"][-1]["no_such_column"] = 1                      # passes the checks, fails while inserting
+        bad = self.dir / "bad.json"
+        bad.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(MoonstemError):
+            B.restore(bad, self.src, force=True)
+        self.assertEqual(snapshot(self.src), before)
+        self.assertEqual([p.name for p in self.dir.iterdir() if "restoring" in p.name], [])
+        self.assertTrue(list(B.backup_dir().glob("*_prerestore.json")))   # the safety copy was written first
+
+    def test_restore_refuses_an_unusable_backup_before_touching_anything(self):
+        with Vault(self.src) as v:
+            good = json.loads(B.write(v, self.dir / "b.json").read_text(encoding="utf-8"))
+        before = snapshot(self.src)
+        for change in ({"schema_version": _db.SCHEMA_VERSION + 1}, {"format_version": 99}, {"edges": None}, {"nodes": {}}):
+            bad = self.dir / "bad.json"
+            bad.write_text(json.dumps({**good, **change}), encoding="utf-8")
+            with self.assertRaises(MoonstemError, msg=str(change)):
+                B.restore(bad, self.src, force=True)
+            self.assertEqual(snapshot(self.src), before)
+        self.assertFalse(list(B.backup_dir().glob("*_prerestore.json")))
+
+    def test_force_restore_saves_the_old_memory_and_sets_the_sync_base_aside(self):
+        with Vault(self.src) as v:
+            path = B.write(v, self.dir / "b.json")
+        (self.dir / "sync-base.json").write_text("{}", encoding="utf-8")
+        (self.dir / "sync-base.json.old").write_text("older", encoding="utf-8")
+        B.restore(path, self.src, force=True)
+        self.assertFalse((self.dir / "sync-base.json").exists())
+        self.assertEqual((self.dir / "sync-base.json.old").read_text(encoding="utf-8"), "{}")
+        saved = list(B.backup_dir().glob("*_prerestore.json"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(json.loads(saved[0].read_text(encoding="utf-8"))["nodes"]), 4)
 
     def test_empty_memory_is_not_backed_up(self):
         with Vault(self.dir / "empty.db") as v:

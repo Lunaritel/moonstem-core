@@ -30,6 +30,15 @@ SAMPLE = """{
 
 
 class JsoncTest(unittest.TestCase):
+    def test_unterminated_block_comment_does_not_hang(self):
+        import threading
+        out = []
+        t = threading.Thread(target=lambda: out.append(oc.strip_jsonc('{"a": 1 /* never closed')), daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "strip_jsonc looped forever")
+        self.assertEqual(out[0].strip(), '{"a": 1')
+
     def test_strip_keeps_urls_inside_strings(self):
         d = oc.parse(SAMPLE)
         self.assertEqual(d["provider"]["x"]["options"]["baseURL"], "http://localhost:11434/v1")

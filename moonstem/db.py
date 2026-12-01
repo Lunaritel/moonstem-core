@@ -75,7 +75,7 @@ CREATE INDEX edges_dst ON edges(dst);   -- the primary key already makes lookups
 CREATE TABLE history(
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
     at      REAL NOT NULL,
-    op      TEXT NOT NULL,      -- create, update, delete, link, unlink
+    op      TEXT NOT NULL,      -- create, update, delete, link, unlink, sync
     node_id TEXT,
     data    TEXT NOT NULL       -- JSON snapshot needed to reverse the change
 );

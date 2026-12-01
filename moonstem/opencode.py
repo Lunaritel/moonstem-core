@@ -57,7 +57,10 @@ def strip_jsonc(text: str) -> str:
                 break
             continue
         elif text.startswith("/*", i):
-            i = text.find("*/", i + 2) + 2
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break                                   # unterminated comment: the rest is comment
+            i = end + 2
             continue
         else:
             out.append(c)

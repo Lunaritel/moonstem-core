@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import sqlite3
 import subprocess
 import sys
 import time
@@ -35,7 +36,9 @@ BRANCH = "data-backup"
 COUNTERS = ("hits", "accessed")        # change on every recall: not real edits
 AUTO_EVERY = 3300                      # seconds between automatic syncs (a bit under an hour)
 FULL_PUSH_EVERY = 86400                # counters-only changes are pushed at most once a day
-LOCK_STALE = 600
+LOCK_STALE = 1800                      # a lock untouched this long (seconds) was left by a crashed sync
+MASS_DELETE_MIN = 10                   # a sync may remove at most this many notes...
+MASS_DELETE_SHARE = 0.2                # ...or this share of them, whichever is larger, without being told to
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
@@ -246,13 +249,33 @@ def _counts(old: dict, new: dict) -> dict:
 
 # ---------------------------------------------------------------- applying a merge to the live database
 
-def apply(vault, merged: dict, local: dict) -> None:
-    """Make the database equal to merged (inside one transaction), then rebuild the derived data."""
+def apply(vault, merged: dict, local: dict, *, in_tx: bool = False) -> None:
+    """Make the database equal to merged (inside one transaction), then rebuild the derived data.
+
+    in_tx=True: the caller already opened a transaction (and will commit it); only the stored data is
+    changed here, and the caller must call rebuild() after committing.
+    """
     conn = vault.db
     ids = {n["id"] for n in merged["nodes"]}
     edge_keys = {(e["src"], e["dst"], e["rel"]) for e in merged["edges"]}
     assoc_keys = {(a["a"], a["b"]) for a in merged["associations"]}
-    with conn:
+    old = {n["id"]: n for n in local["nodes"]}
+    new = {n["id"]: n for n in merged["nodes"]}
+    changed = sorted((old.keys() ^ new.keys()) | {i for i in old.keys() & new.keys() if not _node_same(old[i], new[i])})
+
+    def upsert(table, row, keys):
+        where = " AND ".join(f"{k} = ?" for k in keys)
+        if conn.execute(f"SELECT 1 FROM {table} WHERE {where}", [row[k] for k in keys]).fetchone():
+            rest = [c for c in row if c not in keys]
+            if rest:
+                conn.execute(f"UPDATE {table} SET {', '.join(c + ' = ?' for c in rest)} WHERE {where}",
+                             [row[c] for c in rest] + [row[k] for k in keys])
+        else:
+            cols = list(row)
+            conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                         [row[c] for c in cols])
+
+    def write():
         for n in local["nodes"]:
             if n["id"] not in ids:
                 conn.execute("DELETE FROM nodes WHERE id = ?", (n["id"],))      # links etc. go with it
@@ -262,19 +285,6 @@ def apply(vault, merged: dict, local: dict) -> None:
         for a in local["associations"]:
             if (a["a"], a["b"]) not in assoc_keys:
                 conn.execute("DELETE FROM associations WHERE a = ? AND b = ?", (a["a"], a["b"]))
-
-        def upsert(table, row, keys):
-            where = " AND ".join(f"{k} = ?" for k in keys)
-            if conn.execute(f"SELECT 1 FROM {table} WHERE {where}", [row[k] for k in keys]).fetchone():
-                rest = [c for c in row if c not in keys]
-                if rest:
-                    conn.execute(f"UPDATE {table} SET {', '.join(c + ' = ?' for c in rest)} WHERE {where}",
-                                 [row[c] for c in rest] + [row[k] for k in keys])
-            else:
-                cols = list(row)
-                conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                             [row[c] for c in cols])
-
         for r in merged["universes"]:
             upsert("universes", r, ("name",))
         for r in merged["spaces"]:
@@ -285,6 +295,23 @@ def apply(vault, merged: dict, local: dict) -> None:
             upsert("edges", r, ("src", "dst", "rel"))
         for r in merged["associations"]:
             upsert("associations", r, ("a", "b"))
+        if changed:                       # tell undo that sync touched these notes (it must not revert them)
+            batch = conn.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
+            now = time.time()
+            conn.executemany("INSERT INTO history(at, op, node_id, data, batch, session) VALUES (?,?,?,?,?,?)",
+                             [(now, "sync", i, "{}", batch, "sync") for i in changed])
+            vault._prune(changed)
+
+    if in_tx:
+        write()
+        return
+    with conn:
+        write()
+    rebuild(vault, merged)
+
+
+def rebuild(vault, merged: dict) -> None:
+    """Re-derive vectors, sections and cluster names after a merge was committed."""
     vault.refresh_embeddings()
     vault.consolidate()
     _backup._reapply_cluster_names(vault, merged.get("named_clusters", []))
@@ -298,9 +325,11 @@ def apply(vault, merged: dict, local: dict) -> None:
 def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dict:
     """Connect this computer to the repo: make the sync folder and download the data branch if it exists."""
     if configured(h):
-        raise SyncError(f"already set up ({sync_dir(h)}). Delete that folder and sync-state.json to start over.")
+        raise SyncError(f"already set up ({sync_dir(h)}). Delete that folder and sync-state.json to start over "
+                        f"(an old sync-base.json is set aside automatically, so nothing counts as deleted).")
     if not allow_public:
         _check_private(url)
+    _backup.move_base_aside(home(h))
     d = sync_dir(h)
     d.mkdir(parents=True, exist_ok=True)
     _git(["init", "-b", BRANCH], d)
@@ -315,6 +344,8 @@ def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dic
 
 
 class _Lock:
+    """One sync at a time. The file holds our pid and time; its mtime is refreshed while we work, so
+    a slow sync is never mistaken for a crashed one."""
     def __init__(self, h):
         self.path = home(h) / "sync.lock"
 
@@ -322,8 +353,7 @@ class _Lock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(2):
             try:
-                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                return self
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 try:
                     if time.time() - self.path.stat().st_mtime > LOCK_STALE:
@@ -332,50 +362,133 @@ class _Lock:
                 except OSError:
                     pass
                 raise SyncError("another sync is already running")
+            with os.fdopen(fd, "w") as f:
+                f.write(f"{os.getpid()} {time.time()}")
+            return self
         raise SyncError("another sync is already running")
+
+    def touch(self) -> None:
+        try:
+            os.utime(self.path)
+        except OSError:
+            pass
 
     def __exit__(self, *exc):
         try:
-            self.path.unlink()
+            if self.path.read_text(encoding="utf-8").split()[:1] == [str(os.getpid())]:
+                self.path.unlink()                            # only if it's still ours
         except OSError:
             pass
 
 
-def run(vault, *, dry_run: bool = False, h: Path | None = None) -> dict:
+def _fetch(d: Path) -> bool:
+    """Download GitHub's copy. True = got it, False = the data branch doesn't exist yet (first sync).
+
+    Anything else (no network, GitHub down, bad login) raises. That difference matters: treating
+    "couldn't download" as "GitHub is empty" made the merge think every note had been deleted on
+    another computer, and wiped this one (found 2026-11-30).
+    """
+    r = _git(["ls-remote", "--exit-code", "--heads", "origin", BRANCH], d, check=False, timeout=60)
+    if r.returncode == 2:                       # reached GitHub, and the branch isn't there
+        return False
+    if r.returncode != 0:
+        raise SyncError(f"couldn't reach GitHub, nothing changed; will try again later "
+                        f"({(r.stderr or r.stdout).strip()[:200]})")
+    _git(["fetch", "origin", BRANCH], d)        # raises SyncError on failure
+    return True
+
+
+def _check_upload(local: dict, base: dict | None, remote: dict | None, merged: dict, allow: bool) -> None:
+    """Safety nets for bugs: refuse a sync that would delete a large part of either copy of the memory."""
+    if allow:
+        return
+    have = {n["id"] for n in local["nodes"]}
+    keep = {n["id"] for n in merged["nodes"]}
+    if not have and len((base or {}).get("nodes", [])) > MASS_DELETE_MIN:   # (deleting your last few notes is fine)
+        raise SyncError("stopped: the local memory looks empty or missing, but it had notes at the last sync. "
+                        "Nothing was changed or uploaded. Restore a backup (python -m moonstem restore <file> --force), "
+                        "or run  python -m moonstem sync run --allow-deletions  if that's really what you want.")
+    gone = len(have - keep)
+    if gone and (gone > max(MASS_DELETE_MIN, MASS_DELETE_SHARE * len(have)) or (have and not keep)):
+        raise SyncError(f"stopped: this sync would delete {gone} of your {len(have)} notes. Nothing was changed. "
+                        f"If you really deleted them on another computer, run  python -m moonstem sync run --allow-deletions")
+    theirs = {n["id"] for n in (remote or {}).get("nodes", [])}
+    removed = len(theirs - keep)
+    if removed and removed > max(MASS_DELETE_MIN, MASS_DELETE_SHARE * len(theirs)):
+        raise SyncError(f"stopped: this sync would remove {removed} of the {len(theirs)} notes on GitHub. "
+                        f"Nothing was changed or uploaded. If you really deleted them here, run  "
+                        f"python -m moonstem sync run --allow-deletions")
+
+
+def _read_remote(d: Path) -> dict:
+    remote = _read_json(d / FILE)
+    if remote is None:                      # the branch exists but its file is missing or unreadable
+        raise SyncError(f"{FILE} on GitHub is missing or unreadable; nothing changed")
+    if not isinstance(remote, dict) or remote.get("format") != _backup.FORMAT:
+        raise SyncError(f"{FILE} on GitHub isn't a Moonstem backup")
+    for key in ("nodes", "edges", "associations", "universes", "spaces"):
+        if not isinstance(remote.get(key), list):
+            raise SyncError(f"{FILE} on GitHub is damaged (no '{key}' list); nothing changed")
+    if remote.get("schema_version") != _db.SCHEMA_VERSION:
+        raise SyncError(f"GitHub's copy is schema v{remote.get('schema_version')} but this computer is "
+                        f"v{_db.SCHEMA_VERSION}: update Moonstem on the older computer first")
+    return remote
+
+
+def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions: bool = False) -> dict:
     """One full sync: download, merge, update this computer, upload. Returns a summary."""
     if not configured(h):
         raise SyncError("sync isn't set up: run  python -m moonstem sync setup <repo-url>")
     d = sync_dir(h)
     url = state(h).get("url", "")
+    base_path = home(h) / "sync-base.json"
     try:
-        with _Lock(h):
+        with _Lock(h) as lock:
             _check_private(_git(["remote", "get-url", "origin"], d).stdout.strip())
             for attempt in range(3):
-                found = _git(["fetch", "origin", BRANCH], d, check=False).returncode == 0
+                lock.touch()
+                found = _fetch(d)
+                lock.touch()
                 remote = None
                 if found:
                     _git(["reset", "--hard", "FETCH_HEAD"], d)
-                    remote = _read_json(d / FILE)
-                    if remote is not None and remote.get("format") != _backup.FORMAT:
-                        raise SyncError(f"{FILE} on GitHub isn't a Moonstem backup")
-                    if remote is not None and remote.get("schema_version") != _db.SCHEMA_VERSION:
-                        raise SyncError(f"GitHub's copy is schema v{remote.get('schema_version')} but this computer is "
-                                        f"v{_db.SCHEMA_VERSION}: update Moonstem on the older computer first")
-                base = _read_json(home(h) / "sync-base.json")
-                local = _backup.export(vault)
-                merged = merge(base, local, remote)
-                pull = _counts(local, merged)
-                push = _counts(remote, merged) if remote else _counts({"nodes": []}, merged)
-                result = {"pulled": pull, "pushed": push, "dry_run": dry_run}
-                if dry_run:
-                    return result
-
-                if not same_data(merged, local):
-                    safety = _backup.backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_presync.json"
-                    _backup.write(vault, safety)
-                    _backup.prune()
-                    apply(vault, merged, local)
-                    result["safety_backup"] = str(safety)
+                    remote = _read_remote(d)
+                # No copy on GitHub yet: nothing was deleted anywhere, so merge without a base
+                # (a base would make every note look "deleted on the other computer").
+                base = _read_json(base_path) if remote is not None else None
+                if not isinstance(base, dict) or base.get("url") != url:
+                    base = None                     # from another repo (or an old format): plain union
+                # Everything from reading this computer's memory to writing the merge happens in one
+                # transaction holding the write lock, so a save made meanwhile can't be overwritten.
+                try:
+                    vault.db.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as e:
+                    raise SyncError(f"the memory file is busy ({e}); nothing changed, try again")
+                rebuild_needed = False
+                try:
+                    local = _backup.export(vault)
+                    merged = merge(base, local, remote)
+                    if not dry_run:
+                        _check_upload(local, base, remote, merged, allow_deletions)
+                    pull = _counts(local, merged)
+                    push = _counts(remote, merged) if remote else _counts({"nodes": []}, merged)
+                    result = {"pulled": pull, "pushed": push, "dry_run": dry_run}
+                    if dry_run:
+                        return result
+                    if not same_data(merged, local):
+                        safety = _backup.backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_presync.json"
+                        _backup.write(vault, safety)
+                        _backup.prune()
+                        apply(vault, merged, local, in_tx=True)
+                        result["safety_backup"] = str(safety)
+                        rebuild_needed = True
+                    vault.db.commit()
+                finally:
+                    if vault.db.in_transaction:
+                        vault.db.rollback()         # guards, dry run, or any error: nothing changed
+                if rebuild_needed:
+                    rebuild(vault, merged)
+                lock.touch()
 
                 st = state(h)
                 due = time.time() - st.get("last_push", 0) > FULL_PUSH_EVERY and not same_data(merged, remote or merged, loose=False)
@@ -389,7 +502,8 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None) -> dict:
                         continue
                     _save_state(h, last_push=time.time())
                     result["pushed_now"] = True
-                _write_json(home(h) / "sync-base.json", merged)
+                lock.touch()
+                _write_json(base_path, {**merged, "url": url})
                 _save_state(h, last_run=time.time(), last_error=None, last_result=result)
                 return result
             raise SyncError("GitHub kept changing while syncing; try again")
@@ -410,6 +524,8 @@ def auto(h: Path | None = None) -> str:
 
 def _run_with_new_vault(h) -> str:
     from .vault import Vault
+    if not _db.default_path().exists():
+        return "no memory file yet"                             # a background sync must never create a database
     try:
         with Vault(seed=False) as v:
             r = run(v, h=h)
@@ -465,7 +581,7 @@ def main(argv: list[str]) -> int:
             return 0
         if action in ("run", "status"):
             with Vault(seed=False) as v:
-                r = run(v, dry_run=(action == "status"))
+                r = run(v, dry_run=(action == "status"), allow_deletions=("--allow-deletions" in argv))
             p, q = r["pulled"], r["pushed"]
             if action == "status":
                 s = state()
@@ -482,5 +598,5 @@ def main(argv: list[str]) -> int:
     except SyncError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    print("usage: python -m moonstem sync setup <repo-url> | run | status | auto")
+    print("usage: python -m moonstem sync setup <repo-url> | run [--allow-deletions] | status | auto")
     return 2

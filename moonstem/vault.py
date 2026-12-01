@@ -465,15 +465,23 @@ class Vault:
         """
         done = []
         for _ in range(steps):
-            if session_only:
-                batch = self.db.execute("SELECT MAX(batch) FROM history WHERE session = ?", (self.session,)).fetchone()[0]
-            else:
-                batch = self.db.execute("SELECT MAX(batch) FROM history").fetchone()[0]
+            while True:
+                if session_only:
+                    batch = self.db.execute("SELECT MAX(batch) FROM history WHERE session = ?", (self.session,)).fetchone()[0]
+                else:
+                    batch = self.db.execute("SELECT MAX(batch) FROM history").fetchone()[0]
+                if batch is None:
+                    break
+                entries = self.db.execute("SELECT * FROM history WHERE batch = ? ORDER BY seq DESC", (batch,)).fetchall()
+                if all(h["op"] == "sync" for h in entries):       # a sync's marker isn't an action to reverse
+                    with self.db:
+                        self.db.execute("DELETE FROM history WHERE batch = ?", (batch,))
+                    continue
+                break
             if batch is None:
                 if session_only and not done:
                     raise MoonstemError("nothing to undo from this session")
                 break
-            entries = self.db.execute("SELECT * FROM history WHERE batch = ? ORDER BY seq DESC", (batch,)).fetchall()
             if session_only:
                 mine = _touched_ids(entries)
                 later = self.db.execute("SELECT * FROM history WHERE batch > ?", (batch,)).fetchall()
@@ -742,6 +750,8 @@ class Vault:
         self._log("unlink", src, {"edge": dict(row)})
 
     def _reverse(self, op: str, nid: str, data: dict) -> None:
+        if op == "sync":
+            return                  # only a marker: "sync changed this note" (see sync.apply)
         if op == "create":
             self.db.execute("DELETE FROM nodes WHERE id = ?", (nid,))
         elif op == "update":
@@ -849,7 +859,8 @@ def _touched_ids(entries, deliberate_only: bool = False) -> set[str]:
     """Every note id a set of history entries touched (the note itself, plus both ends of links).
 
     deliberate_only skips automatic links: another session's note auto-linking to yours is a side
-    effect, not an edit of your note, so it shouldn't block you from undoing.
+    effect, not an edit of your note, so it shouldn't block you from undoing. A 'sync' entry (another
+    computer's version written in by sync.apply) is a real change and does count.
     """
     ids = set()
     for h in entries:

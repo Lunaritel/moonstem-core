@@ -146,6 +146,36 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(NotFound):
             self.v.get(n.id)
 
+    def test_sync_changes_are_not_undoable_by_the_session(self):
+        from moonstem import MoonstemError
+        from moonstem import backup as B
+        from moonstem import sync as S
+        n = self.v.remember("Plan", "v1", space="projects")
+        local = B.export(self.v)
+        merged = {**local, "nodes": [{**r, "body": "v2 from another computer", "updated": r["updated"] + 10}
+                                     for r in local["nodes"]]}
+        S.apply(self.v, merged, local)
+        self.assertEqual(self.v.get(n.id).body, "v2 from another computer")
+        with self.assertRaises(MoonstemError):
+            self.v.undo(session_only=True)
+        self.assertEqual(self.v.get(n.id).body, "v2 from another computer")
+        self.assertEqual(self.v.history(n.id)[0]["op"], "sync")
+        self.v.undo()                                        # plain undo skips the sync marker: reverses the save
+        with self.assertRaises(NotFound):
+            self.v.get(n.id)
+        self.assertEqual(self.v.history(), [])
+
+    def test_sync_history_stays_bounded(self):
+        from moonstem import backup as B
+        from moonstem import sync as S
+        from moonstem.vault import MAX_VERSIONS
+        n = self.v.remember("Plan", "v0", space="projects")
+        for i in range(MAX_VERSIONS + 10):
+            local = B.export(self.v)
+            merged = {**local, "nodes": [{**r, "body": f"v{i + 1}", "updated": r["updated"] + 1} for r in local["nodes"]]}
+            S.apply(self.v, merged, local)
+        self.assertLessEqual(len(self.v.history(n.id, limit=1000)), MAX_VERSIONS)
+
     def test_history_per_node(self):
         n = self.v.remember("Tracked", space="projects")
         self.v.update(n.id, summary="v2")

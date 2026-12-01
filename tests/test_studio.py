@@ -88,11 +88,12 @@ class StudioApiTest(unittest.TestCase):
         cid = self.api.graph("real")["clusters"][0]["id"]
         self.assertEqual(self.api.rename_cluster(cid, "Fitness")["name"], "Fitness")
         self.assertIn("Fitness", [c["name"] for c in self.api.graph("real")["clusters"]])
+        saved = os.environ.get("MOONSTEM_DB")
         os.environ["MOONSTEM_DB"] = str(self.db)
         try:
             out = snapshot_html(None, "real", Path(self.tmp.name) / "snap" / "index.html", query="gym squat")
         finally:
-            os.environ.pop("MOONSTEM_DB", None)
+            os.environ["MOONSTEM_DB"] = saved
         html = out.read_text(encoding="utf-8")
         self.assertIn("window.__MOONSTEM_SNAPSHOT__", html)
         self.assertTrue((out.parent / "vendor" / "cytoscape.min.js").exists())

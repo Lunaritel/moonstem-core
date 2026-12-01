@@ -5,8 +5,10 @@ learned associations, and the names you or Claude gave to clusters.
 What's NOT (it's derived: rebuilt from the notes on restore): meaning-vectors, the clusters
 themselves, the search index. Also not the undo history: a restored memory starts fresh.
 
-Automatic: the background service writes one backup a day to ~/.moonstem/backups and keeps the
-last KEEP. Override the folder with MOONSTEM_BACKUP_DIR.
+Automatic: the background service writes one backup a day (..._auto.json) to ~/.moonstem/backups
+and keeps the newest KEEP. Safety backups written before a sync or a restore (..._presync.json,
+..._prerestore.json) keep their own, longer allowance. Backups you make by hand are never deleted.
+Override the folder with MOONSTEM_BACKUP_DIR.
 """
 from __future__ import annotations
 
@@ -19,7 +21,9 @@ from . import db as _db
 
 FORMAT = "moonstem-backup"
 FORMAT_VERSION = 1
-KEEP = 14
+KEEP = 14               # daily (_auto) backups
+KEEP_SAFETY = 20        # _presync / _prerestore backups
+SAFETY_SUFFIXES = ('_presync.json', '_prerestore.json')
 
 
 def backup_dir() -> Path:
@@ -61,37 +65,117 @@ def write(vault, path: str | Path | None = None) -> Path:
     return path
 
 
-def restore(path: str | Path, target: str | Path | None = None, *, force: bool = False) -> dict:
-    """Rebuild a memory from a backup file. Refuses to touch a memory that has notes, unless force."""
-    from .vault import MoonstemError, Vault
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if data.get("format") != FORMAT:
+def _validate(data, path) -> None:
+    """Refuse anything that isn't a complete backup this version can read (before touching any memory)."""
+    from .vault import MoonstemError
+    if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise MoonstemError(f"{path} isn't a Moonstem backup")
+    fv, sv = data.get("format_version"), data.get("schema_version")
+    if not isinstance(fv, int) or fv > FORMAT_VERSION:
+        raise MoonstemError(f"{path} has backup format v{fv}, newer than this Moonstem understands (v{FORMAT_VERSION})")
+    if not isinstance(sv, int) or sv > _db.SCHEMA_VERSION:
+        raise MoonstemError(f"{path} is from a newer Moonstem (schema v{sv}, this one is v{_db.SCHEMA_VERSION}): "
+                            f"update Moonstem first")
+    for key in ("universes", "spaces", "nodes", "edges", "associations"):
+        if not isinstance(data.get(key), list):
+            raise MoonstemError(f"{path} is damaged: no '{key}' list")
+
+
+def _sidecars(path: Path) -> list[Path]:
+    return [Path(str(path) + suffix) for suffix in ("-wal", "-shm")]
+
+
+def _delete_db(path: Path) -> None:
+    for p in [path, *_sidecars(path)]:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def move_base_aside(folder: Path) -> bool:
+    """Set a stale sync-base.json aside (as sync-base.json.old) so the next sync is a pure union and
+    nothing counts as deleted. Returns True if there was one."""
+    base = Path(folder) / "sync-base.json"
+    if not base.exists():
+        return False
+    base.replace(base.with_name("sync-base.json.old"))
+    return True
+
+
+def restore(path: str | Path, target: str | Path | None = None, *, force: bool = False) -> dict:
+    """Rebuild a memory from a backup file. Refuses to touch a memory that has notes, unless force.
+
+    All-or-nothing: the backup is checked first, the current memory (if it has notes) is saved to a
+    ..._prerestore.json backup, the new memory is built in a temporary file next to it, and only then
+    swapped in. Any failure leaves the original exactly as it was.
+    """
+    from .vault import MoonstemError, Vault
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise MoonstemError(f"can't read {path}: {e}")
+    _validate(data, path)
     target = Path(target) if target else _db.default_path()
+    has_notes = 0
     if target.exists():
         with Vault(target, seed=False) as v:
             has_notes = v.db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-        if has_notes and not force:
-            raise MoonstemError(f"{target} already has {has_notes} notes; pass force=True (--force) to replace them")
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(target) + suffix)
-            if p.exists():
-                p.unlink()
-    with Vault(target, seed=False) as v:
-        conn = v.db
-        with conn:
-            for table, rows in (("universes", data["universes"]), ("spaces", data["spaces"]),
-                                ("nodes", data["nodes"]), ("edges", data["edges"]),
-                                ("associations", data["associations"])):
-                for r in rows:
-                    cols = list(r)
-                    conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                                 [r[c] for c in cols])
-            v.refresh_embeddings()
-        v.consolidate()
-        renamed = _reapply_cluster_names(v, data.get("named_clusters", []))
-        return {"notes": len(data["nodes"]), "links": len(data["edges"]), "clusters_renamed": renamed,
-                "path": str(target)}
+            if has_notes and not force:
+                raise MoonstemError(f"{target} already has {has_notes} notes; pass force=True (--force) to replace them")
+            if has_notes:
+                write(v, backup_dir() / f"moonstem-{time.strftime('%Y-%m-%d_%H%M%S')}_prerestore.json")
+                prune()
+    tmp = target.with_name(target.name + ".restoring")
+    _delete_db(tmp)
+    try:
+        with Vault(tmp, seed=False) as v:
+            conn = v.db
+            with conn:
+                for table, rows in (("universes", data["universes"]), ("spaces", data["spaces"]),
+                                    ("nodes", data["nodes"]), ("edges", data["edges"]),
+                                    ("associations", data["associations"])):
+                    for r in rows:
+                        cols = list(r)
+                        conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                     [r[c] for c in cols])
+                v.refresh_embeddings()
+            v.consolidate()
+            renamed = _reapply_cluster_names(v, data.get("named_clusters", []))
+    except Exception as e:
+        _delete_db(tmp)
+        raise MoonstemError(f"restore failed, your memory was not changed: {e}")
+    # Swap in. The old -wal/-shm belong to the old file: set them aside first (this also fails, changing
+    # nothing, if another program has the memory open), put them back if the swap fails, delete them after it works.
+    aside = []
+    try:
+        for side in _sidecars(target):
+            if side.exists():
+                gone = side.with_name(side.name + ".replaced")
+                side.replace(gone)
+                aside.append((side, gone))
+        os.replace(tmp, target)
+    except OSError as e:
+        for side, gone in aside:
+            try:
+                gone.replace(side)
+            except OSError:
+                pass
+        _delete_db(tmp)
+        raise MoonstemError(f"restore failed, your memory was not changed (is it open in another program?): {e}")
+    for _, gone in aside:
+        try:
+            gone.unlink()
+        except OSError:
+            pass
+    for side in _sidecars(tmp):                         # (none expected: closing the temp file merges them in)
+        try:
+            side.unlink()
+        except OSError:
+            pass
+    move_base_aside(target.parent)                      # the old sync base describes the old memory
+    return {"notes": len(data["nodes"]), "links": len(data["edges"]), "clusters_renamed": renamed,
+            "path": str(target)}
 
 
 def _reapply_cluster_names(v, named: list[dict]) -> int:
@@ -114,10 +198,10 @@ def _reapply_cluster_names(v, named: list[dict]) -> int:
 
 
 def daily(vault) -> Path | None:
-    """Write today's automatic backup if there isn't one yet, and delete all but the newest KEEP."""
+    """Write today's automatic backup if there isn't one yet, then prune old ones."""
     folder = backup_dir()
     today = time.strftime("%Y-%m-%d")
-    if folder.exists() and any(p.name.startswith(f"moonstem-{today}") for p in folder.glob("moonstem-*.json")):
+    if folder.exists() and any(folder.glob(f"moonstem-{today}*_auto.json")):
         return None
     if not vault.db.execute("SELECT 1 FROM nodes LIMIT 1").fetchone():
         return None                                    # nothing to back up yet
@@ -126,11 +210,16 @@ def daily(vault) -> Path | None:
     return path
 
 
-def prune(folder: Path | None = None, keep: int = KEEP) -> int:
+def prune(folder: Path | None = None, keep: int = KEEP, keep_safety: int = KEEP_SAFETY) -> int:
+    """Keep the newest `keep` daily backups and the newest `keep_safety` safety backups.
+    Anything else (backups made by hand) is never deleted. Returns how many were removed."""
     files = sorted((folder or backup_dir()).glob("moonstem-*.json"), key=lambda p: p.name, reverse=True)
-    for old in files[keep:]:
+    auto = [p for p in files if p.name.endswith("_auto.json")]
+    safety = [p for p in files if p.name.endswith(SAFETY_SUFFIXES)]
+    doomed = auto[keep:] + safety[keep_safety:]
+    for old in doomed:
         old.unlink()
-    return max(0, len(files) - keep)
+    return len(doomed)
 
 
 def main(argv: list[str]) -> int:

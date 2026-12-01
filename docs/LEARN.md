@@ -689,3 +689,17 @@ A socket (or file) is a resource the operating system hands out in limited numbe
 
 ### State lives in a process
 Each running program (process) has its own memory. The hook, the background service and the MCP server are separate processes, so "the last recall" saved in a variable in one is invisible to the others. Anything that must be shared has to go through a shared place: the database, or the shape of the request itself, like "these notes were opened in one call".
+
+## Sync safety (2026-11-30)
+
+### "I couldn't look" is not "there was nothing there"
+Sync compares three versions of the memory: the last synced one (the *base*), this computer's, and GitHub's. A note that's in the base but missing on one side counts as *deleted* on that side. When the download failed, the code carried on as if GitHub's copy were empty, so every note looked deleted there, and sync deleted them here too. The fix is to treat an error as an error: stop, change nothing, try again later. A whole class of data-loss bugs comes from code that turns "unknown" into "empty".
+
+### Safety nets for bugs you haven't found yet
+Even with that fixed, sync now refuses any run that would delete a lot at once (more than 10 notes and more than 20%, on either side) unless you say so with `--allow-deletions`. A real cleanup is rare and easy to confirm, but a bug that deletes everything is a disaster, so it's worth asking.
+
+### Transactions and the write lock
+Reading this computer's memory, merging and writing the result now happen inside one SQLite transaction started with `BEGIN IMMEDIATE`, which takes the write lock straight away. Another program trying to save meanwhile waits a moment instead of having its save silently overwritten.
+
+### All-or-nothing replacement
+Restore used to delete the memory file first and then fill a new one, so any error left you with nothing. Now it builds the new memory in a temporary file and only swaps it in (`os.replace`, an *atomic* rename: it either fully happens or not at all) once it's complete.
