@@ -66,7 +66,16 @@ def _write_secret(f: Path, text: str) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:     # "\n" stays "\n": bash's read keeps a "\r"
         fh.write(text)
-    os.replace(tmp, f)
+    # On Windows a file can't be replaced while another program has it open (curl reading the key, the hook
+    # reading the proof): that lasts milliseconds, so wait a little and try again instead of failing.
+    for attempt in range(40):
+        try:
+            os.replace(tmp, f)
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
 
 
 def proof(create: bool = False) -> str | None:
@@ -306,7 +315,10 @@ def serve(listen_port: int | None = None) -> int:
         return 0
     # The port is ours now: start a fresh key, so a key that leaked earlier (sent to a program that held
     # the port while this service was off) is useless. Clients read the key file on every request.
-    service.key = _rotate_token()
+    try:
+        service.key = _rotate_token()
+    except OSError:                          # the key file stayed busy: keep the current key rather than not start
+        _log_error()
     # After an update the hook command in Claude Code's settings may be out of date (v0.1.3 added the
     # signed reply): refresh Moonstem's own entry, so no manual `install` is ever needed.
     try:
@@ -314,7 +326,11 @@ def serve(listen_port: int | None = None) -> int:
         refresh_hooks()
     except Exception:
         _log_error()
-    service.proof = _rotate_proof()         # likewise a fresh proof (the hook reads it from the file each time)
+    try:
+        service.proof = _rotate_proof()     # likewise a fresh proof (the hook reads it from the file each time)
+    except OSError:
+        _log_error()
+        service.proof = proof(create=True)
     vault.recaller.run("warm up the caches", "real")   # load numpy, the model and the vectors now
     state_file().write_text(json.dumps({"pid": os.getpid(), "port": listen_port or port(), "started": time.time()}),
                             encoding="utf-8")

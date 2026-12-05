@@ -47,7 +47,7 @@ def home(h: Path | None = None) -> Path:
 
 # Updates are only taken from the official repo. A checkout whose origin points anywhere else (a fork, a mirror,
 # an address someone changed) is left alone: an automatic update runs whatever code it downloads.
-OFFICIAL = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)Lunaritel/moonstem(?:-core)?(?:\.git)?/?",
+OFFICIAL = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)Lunaritel/moonstem(?:-core)?(?:\.git)?/?",   # (moonstem-core: the public copy)
                       re.IGNORECASE)
 
 

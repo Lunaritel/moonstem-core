@@ -6,6 +6,19 @@ fix here comes with a test that failed on the old code and passes on the new one
 Versions: `moonstem/__init__.py` and `pyproject.toml`. Phases and design decisions live in
 [`docs/PLAN.md`](PLAN.md); this file is the bug-fix record.
 
+## v0.1.11 (2026-12-05): the service could fail to start on Windows
+
+**Bug:** on Windows a file can't be replaced while another program has it open. When the service started, it
+replaced its key file (and, since v0.1.10, its proof file). If curl or the hook was reading one of them at that
+moment, the service crashed with "Access is denied". Nothing was lost (the hook fell back to the slower path),
+but recall stayed slow until the next start. Found while running the test suite on the public copy.
+**Fix:** the replace is retried for up to 2 seconds (the file is busy for milliseconds). If it still can't be
+replaced, the service keeps the current secret and starts anyway. **Test:**
+`test_a_secret_file_busy_for_a_moment_is_still_replaced` (failed before).
+
+Also: the update check now trusts the public copy, `github.com/Lunaritel/moonstem-core`, as well. Before this,
+people who installed from the public copy never saw the update notice.
+
 ## v0.1.10 (2026-12-05): security audit fixes
 
 A full audit of Moonstem's code (four parallel reviews, each finding then checked by hand). What could happen,

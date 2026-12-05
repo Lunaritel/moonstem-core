@@ -4,7 +4,7 @@ The parts load lazily: `import moonstem` is nearly free, and `moonstem.Vault` pu
 engine the first time it's used. This matters for the per-message hook, which often decides
 there's nothing to search ("ok", "/help") and should exit before loading anything heavy.
 """
-__version__ = "0.1.10"
+__version__ = "0.1.11"
 __all__ = ["Vault", "Node", "Edge", "Hit", "MoonstemError", "NotFound", "WallError", "SecretError"]
 
 _WHERE = {"Node": "models", "Edge": "models", "Hit": "models"}

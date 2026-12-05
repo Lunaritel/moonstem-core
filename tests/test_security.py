@@ -207,6 +207,21 @@ class HookSecretTest(unittest.TestCase):
             h = Fake(bad); h.do_POST()
             self.assertEqual(h.got, 413, bad)
 
+    def test_a_secret_file_busy_for_a_moment_is_still_replaced(self):
+        # Windows: os.replace fails while another program has the file open; the service used to crash at start
+        from unittest import mock
+        from moonstem import daemon
+        real, calls = os.replace, []
+        def busy_twice(a, b):
+            calls.append(1)
+            if len(calls) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return real(a, b)
+        with mock.patch.object(daemon.os, "replace", busy_twice):
+            key = daemon._rotate_token()
+        self.assertEqual(daemon.token(), key)
+        self.assertEqual(len(calls), 3)
+
     def test_odd_characters_in_a_path_cant_run_commands(self):
         from moonstem.install import _dq
         bash = self.TD.git_bash()
@@ -221,7 +236,7 @@ class UpdateOriginTest(unittest.TestCase):
     def test_only_the_official_repo_is_trusted(self):
         from moonstem import update as U
         for ok in ("https://github.com/Lunaritel/moonstem.git", "https://github.com/Lunaritel/moonstem\n",
-                   "git@github.com:Lunaritel/moonstem.git"):
+                   "git@github.com:Lunaritel/moonstem.git", "https://github.com/Lunaritel/moonstem-core.git"):
             self.assertTrue(U.trusted_origin(ok), ok)
         for bad in ("https://github.com/someone/moonstem.git", "https://github.com/Lunaritel/moonstem.git.evil.com/x",
                     "https://evil.com/Lunaritel/moonstem.git", "C:/somewhere/moonstem.git"):
