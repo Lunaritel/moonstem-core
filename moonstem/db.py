@@ -287,6 +287,8 @@ def connect(path: str | Path, readonly: bool = False, timeout: float | None = No
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version != SCHEMA_VERSION:
             conn.close()
+            if version > SCHEMA_VERSION:
+                raise SchemaError(f"database schema v{version} is newer than this code (v{SCHEMA_VERSION})")
             raise SchemaError(f"database is schema v{version}; open it normally once to upgrade to v{SCHEMA_VERSION}")
         return conn
     if str(path) != ":memory:":
@@ -294,6 +296,16 @@ def connect(path: str | Path, readonly: bool = False, timeout: float | None = No
     conn = (sqlite3.connect(str(path), check_same_thread=False) if timeout is None
             else sqlite3.connect(str(path), check_same_thread=False, timeout=timeout))
     conn.row_factory = sqlite3.Row            # rows behave like dicts: row["title"]
+    try:
+        _prepare(conn)
+    except BaseException:
+        conn.close()                          # a locked or too-new file: don't leave it open (Windows can't delete it)
+        raise
+    return conn
+
+
+def _prepare(conn: sqlite3.Connection) -> None:
+    """Settings for a writable connection, then any schema upgrade steps."""
     # Lets deleted space be handed back to the disk (only takes effect on a brand-new file).
     conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
     conn.execute("PRAGMA foreign_keys = ON")  # SQLite leaves FK checks off unless asked
@@ -307,10 +319,14 @@ def connect(path: str | Path, readonly: bool = False, timeout: float | None = No
         [(v, MIGRATIONS[v]) for v in range(max(version, 1) + 1, SCHEMA_VERSION + 1)]
     for v, sql in steps:
         # One transaction per step: if a step fails, the file stays at the previous version.
+        # BEGIN IMMEDIATE: when several programs open an old file at once (right after an update the
+        # daemon, MCP server and hook all start), the second waits for the first to finish the step...
         try:
-            conn.executescript(f"BEGIN; {sql} PRAGMA user_version = {v}; COMMIT;")
+            conn.executescript(f"BEGIN IMMEDIATE; {sql} PRAGMA user_version = {v}; COMMIT;")
         except sqlite3.Error:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
+            # ...then finds the step already done ("table already exists"): that's fine, move on.
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= v:
+                continue
             raise
-    return conn

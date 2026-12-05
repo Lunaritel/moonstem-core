@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -109,9 +110,15 @@ def _is_public(url: str) -> bool:
     return r.returncode == 0
 
 
+def _redact(url: str) -> str:
+    """A repo address without any user name or token in it (https://user:TOKEN@host/... -> https://***@host/...),
+    for messages and state files: Studio shows them, and they shouldn't carry a password."""
+    return re.sub(r"(//)[^/@\s]*@", r"\1***@", url or "")
+
+
 def _check_private(url: str) -> None:
     if url.startswith(("http://", "https://")) and _is_public(url):
-        raise SyncError(f"{url} is PUBLIC: anyone could read your memory. Make the repo private first "
+        raise SyncError(f"{_redact(url)} is PUBLIC: anyone could read your memory. Make the repo private first "
                         "(GitHub > Settings > Danger zone > Change visibility).")
 
 
@@ -204,12 +211,15 @@ def merge(base: dict | None, local: dict, remote: dict | None) -> dict:
     edges = {k: v for k, v in sets["edges"].items() if k[0] in nodes and k[1] in nodes}
     assoc = {k: v for k, v in sets["associations"].items() if k[0] in nodes and k[1] in nodes}
 
-    named, seen = [], set()
-    for c in list(local.get("named_clusters", [])) + list(remote.get("named_clusters", [])):
-        ident_key = (c["universe"], c["level"], c["name"])
-        if ident_key not in seen:
-            seen.add(ident_key)
-            named.append({**c, "members": [m for m in c["members"] if m in nodes]})
+    # Section names, three-way like everything else (a plain union kept every old name forever, and a
+    # rename could flip back). A name is (universe, level, name); its member list drifts as notes are
+    # added, so it isn't compared: a name present at the base and gone on one side was renamed or
+    # dropped there. When both sides have it, this computer's member list is kept.
+    named = [{**c, "members": [m for m in c["members"] if m in nodes]}
+             for c in _three_way(by(base, "named_clusters", "universe", "level", "name"),
+                                 by(local, "named_clusters", "universe", "level", "name"),
+                                 by(remote, "named_clusters", "universe", "level", "name"),
+                                 lambda a, b: True, lambda a, b: a).values()]
     named.sort(key=lambda c: (c["universe"], c["level"], c["name"]))
 
     sessions, events = _sessions.merge_synced(
@@ -286,7 +296,12 @@ def apply(vault, merged: dict, local: dict, *, in_tx: bool = False) -> None:
     new = {n["id"]: n for n in merged["nodes"]}
     changed = sorted((old.keys() ^ new.keys()) | {i for i in old.keys() & new.keys() if not _node_same(old[i], new[i])})
 
+    columns = {}
+
     def upsert(table, row, keys):
+        if table not in columns:
+            columns[table] = _backup.table_columns(conn, table)
+        row = {k: v for k, v in row.items() if k in columns[table]}   # never paste a key from the file into SQL
         where = " AND ".join(f"{k} = ?" for k in keys)
         if conn.execute(f"SELECT 1 FROM {table} WHERE {where}", [row[k] for k in keys]).fetchone():
             rest = [c for c in row if c not in keys]
@@ -387,8 +402,34 @@ def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dic
     found = _git(["fetch", "origin", BRANCH], d, check=False).returncode == 0
     if found:
         _git(["reset", "--hard", "FETCH_HEAD"], d)
-    _save_state(h, url=url, branch=BRANCH, set_up=time.time())
-    return {"url": url, "remote_has_data": found, "folder": str(d)}
+    _save_state(h, url=_redact(url), branch=BRANCH, set_up=time.time())
+    return {"url": _redact(url), "remote_has_data": found, "folder": str(d)}
+
+
+LOCK_DEAD = 24 * 3600           # a lock this old is stale even if its pid now belongs to another program
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)              # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259   # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)                                     # signal 0: only checks it exists (not on Windows)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True                                         # exists, owned by someone else
 
 
 class _Lock:
@@ -397,6 +438,12 @@ class _Lock:
     def __init__(self, h):
         self.path = home(h) / "sync.lock"
 
+    def _owner(self) -> int | None:
+        try:
+            return int(self.path.read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(2):
@@ -404,8 +451,11 @@ class _Lock:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 try:
-                    if time.time() - self.path.stat().st_mtime > LOCK_STALE:
-                        self.path.unlink()                    # left behind by a crashed sync
+                    age = time.time() - self.path.stat().st_mtime
+                    # Old AND its program is gone: left by a crash. A sync whose computer slept past
+                    # LOCK_STALE is still alive, so it keeps its lock (a day is the hard limit).
+                    if age > LOCK_STALE and (age > LOCK_DEAD or not _pid_alive(self._owner())):
+                        self.path.unlink()
                         continue
                 except OSError:
                     pass
@@ -468,7 +518,16 @@ def _check_upload(local: dict, base: dict | None, remote: dict | None, merged: d
                         f"python -m moonstem sync run --allow-deletions")
 
 
+MAX_REMOTE_BYTES = 200 * 1024 * 1024     # a backup file bigger than this is refused (memory is ~1 MB per 1000 notes)
+FUTURE_SLACK = 300                       # seconds: an edit "from the future" (another clock, or forged) is clamped
+
+
 def _read_remote(d: Path) -> dict:
+    try:
+        if (d / FILE).stat().st_size > MAX_REMOTE_BYTES:
+            raise SyncError(f"{FILE} on GitHub is over {MAX_REMOTE_BYTES >> 20} MB; nothing changed")
+    except OSError:
+        pass
     remote = _read_json(d / FILE)
     if remote is None:                      # the branch exists but its file is missing or unreadable
         raise SyncError(f"{FILE} on GitHub is missing or unreadable; nothing changed")
@@ -480,6 +539,28 @@ def _read_remote(d: Path) -> dict:
     for key in _backup.COMPACT_KEYS:                # optional, but a wrong type means the file is damaged
         if key in remote and not isinstance(remote[key], list):
             raise SyncError(f"{FILE} on GitHub is damaged ('{key}' isn't a list); nothing changed")
+    if "named_clusters" in remote and not isinstance(remote["named_clusters"], list):
+        raise SyncError(f"{FILE} on GitHub is damaged ('named_clusters' isn't a list); nothing changed")
+    for key, need in (("nodes", ("id", "universe")), ("edges", ("src", "dst", "rel")),
+                      ("named_clusters", ("universe", "level", "name"))):
+        if any(not isinstance(r, dict) or any(k not in r for k in need) for r in remote.get(key) or []):
+            raise SyncError(f"{FILE} on GitHub is damaged (a '{key}' row is incomplete); nothing changed")
+    # Every value must be text or a number, and the keys that rows are matched by must be text: anything else
+    # would crash the merge (or worse). Unknown keys are dropped later, against the real table columns.
+    for key, ids in (("nodes", ("id", "universe")), ("edges", ("src", "dst", "rel")), ("associations", ("a", "b")),
+                     ("universes", ()), ("spaces", ())):
+        for r in remote[key]:
+            if not isinstance(r, dict) or any(not isinstance(v, _backup.SCALAR) for v in r.values()) \
+                    or any(not isinstance(r.get(k), str) for k in ids):
+                raise SyncError(f"{FILE} on GitHub is damaged (a '{key}' row has a wrong value); nothing changed")
+    for c in remote.get("named_clusters") or []:
+        if not isinstance(c.get("members", []), list) or not isinstance(c.get("name"), str):
+            raise SyncError(f"{FILE} on GitHub is damaged (a named section is malformed); nothing changed")
+    latest = time.time() + FUTURE_SLACK
+    for n in remote["nodes"]:                # a forged far-future date would win every edit conflict forever
+        for k in ("updated", "created", "accessed"):
+            if isinstance(n.get(k), (int, float)) and n[k] > latest:
+                n[k] = latest
     remote["sessions"], remote["session_events"] = _backup.clean_sessions(
         remote.get("sessions"), remote.get("session_events"))   # skip bad rows instead of crashing on them
     theirs = remote.get("schema_version")
@@ -566,13 +647,18 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                     _save_state(h, last_push=time.time())
                     result["pushed_now"] = True
                 lock.touch()
-                _write_json(base_path, {**merged, "url": url})
+                # The base is "what both computers last agreed on", which is what's on GitHub now. If we
+                # didn't upload (only learned ties / recall events changed here), that's the remote copy,
+                # not our merge: writing the merge would make those local-only rows look "deleted on the
+                # other computer" at the next sync, and they'd be removed.
+                agreed = merged if result.get("pushed_now") else remote
+                _write_json(base_path, {**agreed, "url": url})
                 _save_state(h, last_run=time.time(), last_error=None, last_result=result)
                 return result
             raise SyncError("GitHub kept changing while syncing; try again")
     except SyncError as e:
         if not dry_run:
-            _save_state(h, last_attempt=time.time(), last_error=str(e))
+            _save_state(h, last_attempt=time.time(), last_error=_redact(str(e)))
         raise
 
 
@@ -594,7 +680,7 @@ def _run_with_new_vault(h) -> str:
             r = run(v, h=h)
         return f"ok: pulled {r['pulled']}, pushed {r['pushed']}"
     except Exception as e:                                      # background: record, never crash
-        _save_state(h, last_attempt=time.time(), last_error=str(e))
+        _save_state(h, last_attempt=time.time(), last_error=_redact(str(e)))
         return f"error: {e}"
 
 
@@ -607,8 +693,12 @@ def spawn_background(mode: str = "auto") -> None:
     env = dict(os.environ)
     root = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    from .db import PATH_SETTINGS
+    for key in PATH_SETTINGS:                            # relative settings would move with the folder
+        if env.get(key) and not os.path.isabs(env[key]):
+            env[key] = os.path.abspath(env[key])
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-              cwd=str(home()), env=env)
+              cwd=root, env=env)          # python -m imports from its folder first: never a writable data folder
     if os.name == "nt":
         kw["creationflags"] = 0x00000008 | 0x00000200 | NO_WINDOW
     else:

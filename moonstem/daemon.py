@@ -49,6 +49,48 @@ def header_file() -> Path:
     return home() / "daemon.header"
 
 
+def proof_file() -> Path:
+    return home() / "daemon.proof"
+
+
+def _write_secret(f: Path, text: str) -> None:
+    """Write a secret file all at once (a reader never sees half of it) that only this user can read: on Linux and
+    macOS the folder is 0700 and the file 0600 (on Windows the user profile's permissions already do this)."""
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(f.parent, 0o700)
+        except OSError:
+            pass
+    tmp = f.with_name(f.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:     # "\n" stays "\n": bash's read keeps a "\r"
+        fh.write(text)
+    os.replace(tmp, f)
+
+
+def proof(create: bool = False) -> str | None:
+    """A second secret the service puts in front of every hook reply. It is never sent TO the port, so a
+    program squatting on the port can't know it, and the hook ignores a reply without it."""
+    f = proof_file()
+    if f.exists():
+        return f.read_text(encoding="utf-8").strip() or None
+    if not create:
+        return None
+    return _rotate_proof()
+
+
+def _rotate_proof() -> str:
+    """A new proof secret. The service makes one each time it starts, so a proof that leaked (shown on screen,
+    copied somewhere) stops working; the hook reads the file on every message, so nothing else has to change."""
+    value = "MS" + secrets.token_hex(16)
+    _write_secret(proof_file(), value + "\n")
+    return value
+
+
+PROOF_HEADER = "X-Moonstem-Proof"
+
+
 def state_file() -> Path:
     return home() / "daemon.json"
 
@@ -61,8 +103,7 @@ def token(create: bool = False) -> str | None:
     if not create:
         return None
     key = secrets.token_urlsafe(24)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(f"{HEADER}: {key}\n", encoding="utf-8")
+    _write_secret(f, f"{HEADER}: {key}\n")
     return key
 
 
@@ -76,21 +117,37 @@ class Service(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False      # on Windows, reuse would let two copies share the port
 
+    def server_bind(self):
+        import socket
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):    # Windows: nobody else may bind this port while we run
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def __init__(self, vault, key: str, port: int):
         super().__init__(("127.0.0.1", port), Handler)
         self.vault, self.key = vault, key
+        self.proof = proof()          # signs hook replies (see proof())
         self.lock = threading.Lock()  # one search at a time on the shared connection
         self.last = time.time()
         self.stamp = code_stamp()
 
 
+MAX_REQUEST = 4 * 1024 * 1024        # bytes: a message bigger than this isn't a chat message
+
+
 class Handler(BaseHTTPRequestHandler):
     server: Service
+    timeout = 10                      # seconds: a client that connects and then stalls can't hold a thread forever
 
     def log_message(self, *args):     # no console spam
         pass
 
-    def _reply(self, code: int, body: str = "", ctype: str = "application/json") -> None:
+    def _reply(self, code: int, body: str = "", ctype: str = "application/json", signed: bool = False) -> None:
+        if signed and self.headers.get(PROOF_HEADER):
+            if not self.server.proof:
+                self.server.proof = proof()      # `install` ran while this service was already running
+            if self.server.proof:
+                body = self.server.proof + body
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -113,7 +170,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._reply(401)
         self.server.last = time.time()
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_REQUEST:   # a negative length read until the client hung up
+            return self._reply(413)
         raw = self.rfile.read(length).decode("utf-8-sig", errors="replace") if length else ""
         if self.path == "/hook":
             from .hook import build_context, hook_output, hook_project, note_recall
@@ -128,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 _log_error()
                 out = ""                                       # never block the user's message
-            return self._reply(200, out)
+            return self._reply(200, out, signed=True)
         if self.path == "/shutdown":
             self._reply(200, '{"ok": true}')
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -178,39 +240,50 @@ def _watch(service: Service) -> None:
     last_prune = 0.0
     while True:
         time.sleep(CHECK_EVERY)
-        if time.time() - last_backup_check > 3600:
-            last_backup_check = time.time()
-            try:
-                from .backup import daily
-                with service.lock:
-                    daily(service.vault)
-            except Exception:
-                _log_error()
-            if time.time() - last_prune > 86400:
-                last_prune = time.time()
-                _daily_sessions(service)
-            try:
-                from .sync import spawn_background
-                spawn_background("auto")          # keeps other computers in step (does nothing unless set up)
-            except Exception:
-                _log_error()
-            try:
-                from .update import spawn_background as spawn_update
-                spawn_update()                    # fetches newer code at most daily (only on a clean main checkout)
-            except Exception:
-                _log_error()
-        idle = time.time() - service.last > IDLE_SECONDS
-        stale = code_stamp() != service.stamp
-        gone = not Path(service.vault.path).exists()
-        if idle or stale or gone:
-            if not gone:
+        # One bad tick (say, a code file deleted by an update mid-check) must not kill this thread: without
+        # it the service would never quit, never restart on new code and stop the daily backups and syncs.
+        try:
+            if time.time() - last_backup_check > 3600:
+                last_backup_check = time.time()
                 try:
-                    from .sync import spawn_background
-                    spawn_background("run")       # upload this session's notes before going quiet
+                    from .backup import daily
+                    with service.lock:
+                        daily(service.vault)
                 except Exception:
                     _log_error()
-            service.shutdown()
-            return
+                if time.time() - last_prune > 86400:
+                    last_prune = time.time()
+                    _daily_sessions(service)
+                try:
+                    from .sync import spawn_background
+                    spawn_background("auto")          # keeps other computers in step (does nothing unless set up)
+                except Exception:
+                    _log_error()
+                try:
+                    from .update import spawn_background as spawn_update
+                    spawn_update()                    # checks for newer code at most daily; only notes it (installing is your click)
+                except Exception:
+                    _log_error()
+            idle = time.time() - service.last > IDLE_SECONDS
+            stale = code_stamp() != service.stamp
+            gone = not Path(service.vault.path).exists()
+            if idle or stale or gone:
+                if not gone:
+                    try:
+                        from .sync import spawn_background
+                        spawn_background("run")       # upload this session's notes before going quiet
+                    except Exception:
+                        _log_error()
+                service.shutdown()
+                return
+        except Exception:
+            _log_error()
+
+
+def _rotate_token() -> str:
+    key = secrets.token_urlsafe(24)
+    _write_secret(header_file(), f"{HEADER}: {key}\n")
+    return key
 
 
 def serve(listen_port: int | None = None) -> int:
@@ -231,6 +304,17 @@ def serve(listen_port: int | None = None) -> int:
     except OSError:                           # port taken: another copy is already running
         vault.close()
         return 0
+    # The port is ours now: start a fresh key, so a key that leaked earlier (sent to a program that held
+    # the port while this service was off) is useless. Clients read the key file on every request.
+    service.key = _rotate_token()
+    # After an update the hook command in Claude Code's settings may be out of date (v0.1.3 added the
+    # signed reply): refresh Moonstem's own entry, so no manual `install` is ever needed.
+    try:
+        from .install import refresh_hooks
+        refresh_hooks()
+    except Exception:
+        _log_error()
+    service.proof = _rotate_proof()         # likewise a fresh proof (the hook reads it from the file each time)
     vault.recaller.run("warm up the caches", "real")   # load numpy, the model and the vectors now
     state_file().write_text(json.dumps({"pid": os.getpid(), "port": listen_port or port(), "started": time.time()}),
                             encoding="utf-8")
@@ -315,7 +399,7 @@ def start_in_background() -> None:
     code_root = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = os.pathsep.join([code_root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
     kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-                  cwd=str(home()), env=env)
+                  cwd=code_root, env=env)   # python -m imports from its folder first: never a writable data folder
     if os.name == "nt":
         kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # detached, own group, no window
     else:

@@ -167,10 +167,10 @@ class ClusterTest(unittest.TestCase):
     def test_auto_consolidates_as_the_network_grows(self):
         fill(self.v, per_topic=8)                              # 32 notes: crosses MIN_NOTES
         self.assertGreater(len(self.v.clusters()), 0)
-        first = self.v.db.execute("SELECT value FROM meta").fetchone()[0]
+        first = self.v.db.execute("SELECT value FROM meta WHERE key = 'consolidated:real'").fetchone()[0]
         for i in range(C.AUTO_EVERY):
             self.v.remember(f"extra {i}", "lift weights gym squat bench", space="habits")
-        second = self.v.db.execute("SELECT value FROM meta").fetchone()[0]
+        second = self.v.db.execute("SELECT value FROM meta WHERE key = 'consolidated:real'").fetchone()[0]
         self.assertNotEqual(first, second)
 
     def test_deleting_a_note_removes_its_memberships(self):

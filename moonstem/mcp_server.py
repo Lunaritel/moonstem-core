@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 import time
 
 from typing_extensions import NotRequired, TypedDict   # (comes with mcp; typing's TypedDict needs Python 3.12+ here)
@@ -79,15 +80,23 @@ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world
 DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 
 
+# The MCP library runs tool calls in worker threads, and Claude can send several at once. They all share
+# one Vault: one SQLite connection and one "current batch". A connection may only be used by one thread at
+# a time, so tool calls take turns (the Studio needed the same fix on 2026-11-06).
+_LOCK = threading.RLock()
+
+
 def friendly(fn):
-    """Turn Moonstem's errors into ToolError, whose message reaches Claude. Moonstem's messages are
-    written to say how to fix the problem ("no space 'math'. Known: school, ..."), so Claude can retry."""
+    """Run one tool call at a time, and turn Moonstem's errors into ToolError, whose message reaches Claude.
+    Moonstem's messages are written to say how to fix the problem ("no space 'math'. Known: school, ..."),
+    so Claude can retry."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except MoonstemError as e:
-            raise ToolError(str(e)) from e
+        with _LOCK:
+            try:
+                return fn(*args, **kwargs)
+            except MoonstemError as e:
+                raise ToolError(str(e)) from e
     return wrapper
 
 
@@ -203,8 +212,10 @@ def memory_get_many(ids: list[str]) -> list[dict]:
     """Open several notes in full in ONE call (up to 50), e.g. the [id:...] pointers from memory_context."""
     v = vault()
     ids = list(dict.fromkeys(ids[:50]))          # the same id twice is one note, not two
-    if 2 <= len(ids) <= MAX_TOGETHER:
-        v.recaller.last = None            # the explicit tie below covers this batch; don't count it twice
+    if len(ids) >= 2:
+        # Opening notes one by one after a recall ties them (Vault.get -> note_used). Not here: a small
+        # batch gets one explicit tie below, and a bulk open (7+) isn't a statement that they belong together.
+        v.recaller.last = None
     out, opened = [], []
     for i in ids:
         try:

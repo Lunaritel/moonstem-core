@@ -4,6 +4,8 @@ Run with:  python -m unittest -v
 """
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -96,8 +98,33 @@ class StudioApiTest(unittest.TestCase):
             os.environ["MOONSTEM_DB"] = saved
         html = out.read_text(encoding="utf-8")
         self.assertIn("window.__MOONSTEM_SNAPSHOT__", html)
-        self.assertTrue((out.parent / "vendor" / "cytoscape.min.js").exists())
         self.assertTrue((out.parent / "studio.js").exists())
+        self.assertTrue((out.parent / "galaxy.js").exists())
+        self.assertTrue((out.parent / "vendor" / "fonts" / "inter-latin.woff2").exists())
+        self.assertIn('<canvas id="galaxy"', html)
+        self.assertLess(html.index("galaxy.js"), html.index("studio.js"))        # the renderer loads first
+
+    def test_no_cytoscape_left(self):
+        web = Path(__file__).resolve().parent.parent / "moonstem" / "studio" / "web"
+        self.assertFalse(list((web / "vendor").glob("*cytoscape*")) + list((web / "vendor").glob("*cose*")))
+        for name in ("index.html", "studio.js", "studio.css", "galaxy.js"):
+            text = (web / name).read_text(encoding="utf-8").lower()
+            self.assertNotIn("cytoscape", text, name)
+            self.assertNotIn("fcose", text, name)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_galaxy_node_check(self):
+        """The renderer's layout (deterministic, fast, keeps old positions) and its drawing code, run in node against a fake canvas."""
+        script = Path(__file__).resolve().parent / "js" / "galaxy_check.js"
+        r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_wave_days_do_not_depend_on_time_zone(self):
+        """The wave's day bars name the right date in every time zone (v0.1.6: UTC+13/+14 showed the day before)."""
+        script = Path(__file__).resolve().parent / "js" / "wave_tz_check.js"
+        r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

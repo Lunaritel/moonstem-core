@@ -335,7 +335,7 @@ Every real card number passes a simple test. From the right, double every second
 a lot.
 
 ### Safe config edits
-The installer edits your Claude Code settings, which also hold OtherApp's hooks. So it:
+The installer edits your Claude Code settings, which also hold Orca's hooks. So it:
 1. **backs up** the file first,
 2. **adds** its entry without touching others, recognising its own entry by a marker,
 3. writes **atomically**: to a temp file, then swaps it in, so a crash can't leave a half-written file,
@@ -501,8 +501,9 @@ process group and no window.
 Claude Code runs hook commands with **bash**, which we verified with a throwaway test
 session. `a || b` means "run b only if a failed". So the hook is: ask the service with curl
 `||` run the search in Python (which also starts the service for next time). Catch: a program
-reading **standard input** consumes it, so the message is saved first (`p=$(cat)`) and fed to
-whichever side runs.
+reading **standard input** consumes it, so the message is saved first and fed to whichever side
+runs. (Since v0.1.9 it's saved with bash's own `read` and fed with `<<<`, not `$(cat)` and a pipe: see
+"Processes cost" below.)
 
 ### Measured
 Per-message recall: 0.7–3 s → ~0.1–0.25 s. RAM: ~42 MB (Spotify: typically 200–500 MB).
@@ -590,6 +591,216 @@ an offset disc), the stem (points near a **Bézier curve**) or the root (a small
 ones. The pixels are then encoded as **PNG** by hand (rows + `zlib` compression + checksums) and packed
 into an **.ico**, which is just a little directory of the same picture at several sizes.
 
+## Phase 9a: Writing mode foundations
+
+### The manuscript lives in plain files
+A story is a folder of Markdown chapters plus a small `story.json` (title, world, chapter order).
+The prose never goes into the memory database: files are portable, readable in any editor, and
+easy to back up or put under version control. The memory only holds what's *extracted* from them.
+
+### Autosave with debouncing
+Saving on every keystroke would hammer the disk. **Debouncing** waits until you pause (700 ms)
+and then saves once; any keystroke before that restarts the timer. Ctrl+S saves immediately,
+and switching chapters or modes "flushes" (saves) anything still pending first.
+
+### Path traversal protection
+A chapter name like `../story.json` could trick naive code into writing outside the story's
+folder. That's a **path traversal** attack. Every chapter path is resolved to its real
+location and must sit directly inside the story's `chapters/` folder, or it's refused.
+
+### One heading, two views
+A chapter file starts with `# Title`. The editor shows the title in its own field and the
+body below, then joins them back on save. A test checks the round trip is **byte-for-byte**
+identical, so opening and saving a chapter never changes the file by itself.
+
+## Phase 9b: the AI chat
+
+### Calling an AI over HTTP
+DeepSeek is a web API: Moonstem sends an HTTP POST with the conversation as JSON and gets the
+reply back. It uses the same format as OpenAI's API, so Python's built-in `urllib` is enough and no
+SDK is needed. The key travels in the `Authorization` header and is read from the
+`DEEPSEEK_API_KEY` environment variable, so it never sits in a file Moonstem writes.
+
+### Streaming with Server-Sent Events
+With `"stream": true` the server doesn't wait until the whole reply is ready. It keeps the
+connection open and sends lines like `data: {"choices":[{"delta":{"content":"Mira"}}]}`, one
+small piece at a time, ending with `data: [DONE]`. That's **Server-Sent Events (SSE)**. Reading
+the pieces as they arrive is why text appears word by word.
+
+### Polling
+The Studio's page and Python only talk in request/answer pairs: the page asks, Python answers once.
+Python can't push text to the page by itself. So the reply runs in a **background thread** that
+collects text, and the page asks "anything new since character N?" about 11 times a second. That's
+**polling**. It's simple, and at this rate it looks the same as a live stream.
+
+### Prompt caching and message order
+DeepSeek remembers the beginning of recent requests. If a new request starts with the exact same
+text, that part is a **cache hit** and costs ~50× less. A cache only matches from the start, so the
+parts that never change (the instructions) go first, then the conversation (which only grows at the
+end), and the parts that change every turn (lore, the chapter, the new request) go last.
+
+### Counting cost honestly
+Every reply ends with a `usage` record: input tokens that hit the cache, input that missed, and
+output tokens (including the model's hidden "thinking" tokens). Moonstem multiplies those by the
+published prices (half off outside peak hours) and appends one line per call to `usage.jsonl`. The
+tracker just adds those lines up. The cost always comes from the counts DeepSeek reports, never
+from guessing by text length.
+
+### Testing against a fake server
+The tests start a tiny HTTP server on this computer that answers in the same SSE format, and point
+Moonstem at it. That checks the real network and parsing code without spending money or needing
+the internet. A **test double** like this is a common way to test code that depends on outside
+services.
+
+## Phase 9c: lore extraction
+
+### Fingerprints: noticing what changed without keeping copies
+To send only new or edited paragraphs, Moonstem stores a **fingerprint** of each paragraph it has
+already read: a short hash (SHA-1, cut to 16 characters). A hash function turns any text into a
+fixed-length code, and the same text always gives the same code, while even a one-letter edit gives a
+completely different one. So "have I read this paragraph?" becomes "is its code in my list?". That's
+fast, and the list stays small because it holds codes, not the text.
+
+### Structured output (JSON mode)
+For lore, Moonstem doesn't want prose back: it wants a list it can act on. DeepSeek's JSON mode
+promises the reply is valid JSON, and the prompt shows the exact shape (title, kind, action, facts...).
+Even so, the code **validates** every item (a known kind? a title? sensible length?) and drops what
+doesn't fit. Rule of thumb: treat anything that comes from outside your program, an AI included, as
+untrusted input.
+
+### Trust, but verify the AI's labels
+The AI says whether an item is "new", an "add"ition, a "change" or a "conflict". Moonstem checks it
+against the real notes: a "new" note whose title already exists becomes an addition (so no
+duplicates), a fact already in the note is skipped, and anything touching an important note is
+held for review whatever the AI said. The AI suggests; plain code makes the final call, so a
+wrong label can't sneak a big change through.
+
+### Reasoning effort
+Models like DeepSeek V4.1 "think" before answering, and thinking tokens are billed as output.
+`reasoning_effort: "low"` keeps that short. It's right for a routine sorting job like lore
+extraction. The story chat keeps the default (high), where quality matters more than a fraction of a cent.
+
+### Undo without a time machine
+Each saved lore change is logged with what the note looked like before and the note's version
+number afterwards. Undo puts the old text back, but only if the version still matches. If you've
+edited the note since, undoing would wipe out your edit, so it refuses and says why. This is a
+small form of **optimistic concurrency control**: assume no one else changed it, and check before writing.
+
+## Phase 9d: the contradiction check
+
+### Don't trust, verify (again)
+The AI might "find" a contradiction in a sentence that isn't in your chapter, or name a lore
+note that doesn't exist. Before showing a clash, Moonstem checks both: the note must exist in the
+world and the quoted words must really be in the chapter. If the quote isn't there, the clash is
+still shown, but without a "Fix text" button, so the AI can never rewrite text it imagined.
+
+### Remembering "it's intentional"
+When you mark a clash as intentional (a lie, an unreliable narrator), Moonstem keeps it in a small
+list. Every later check tells the AI about the list, *and* filters the results itself, so even if
+the AI flags it again you won't see it. Two independent safeguards are more reliable than one.
+
+### Race conditions and locks
+The Studio's bridge can be called from several threads at once: the chat reply and the
+contradiction check start at the same moment. Both used the same SQLite connection, and a
+connection can't do two things at once, so one of them crashed. That's a **race condition**: the
+bug only appears when two things happen to overlap. The fix is a **lock**: a token only one thread
+can hold at a time; the others wait their turn. The slow part (waiting for the AI over the
+internet) happens *outside* the lock, so nobody waits on the network. A test starts 6 threads
+hammering the bridge at once; without the lock it fails, with it it passes.
+
+## Phase 9e: lore book and polish
+
+### Caches and cache busting
+Browsers keep copies of pages they've loaded (a **cache**) so the next load is faster. The
+Studio's window is a browser too, and after an update it kept showing the old page layout with the
+new code, which broke Write mode. **Cache busting** fixes it: the window opens `index.html?v=1a2b3c`,
+where the code after `v=` is a fingerprint of the Studio's files. Change a file and the address
+changes, and a new address is never in the cache. The page passes the same code on to its script
+and style files.
+
+### Real-window tests catch what unit tests can't
+Both of those bugs passed every unit test and every screenshot. They only appeared when a script
+drove the real Studio window: typing, sending, clicking buttons. Unit tests check the parts;
+**end-to-end tests** check the parts working together, in the real environment, with real timing.
+
+### Why replies stopped mid-sentence: max_tokens and thinking
+Every request sets `max_tokens`, the most the model may produce. With a "thinking" model that limit
+covers the hidden thinking *and* the visible answer. At 2,500 tokens, the AI sometimes spent
+1,400 thinking and ran out of room partway through the scene. The server says why a reply ended in
+`finish_reason`: "stop" means it finished, "length" means it hit the limit. Moonstem now
+gives replies far more room, and when `finish_reason` is "length" it offers a Continue button.
+
+## Write mode redesign: the AI edits the chapter
+
+### Find-and-replace edits instead of rewriting everything
+To change your chapter, the AI doesn't send the whole chapter back. It sends small edits: "find
+this exact passage, replace it with this". That's cheaper (only the changed parts come back), and
+safer: Moonstem only applies an edit if the passage appears in the chapter **exactly once**. Zero
+times means the AI misquoted or you changed it; twice means the spot is ambiguous. Either way the
+edit is skipped and you're told why, instead of something changing in the wrong place. (This is
+the same idea code editors and tools like Claude Code use to edit files.)
+
+### Apply to the live text, not the file
+The edits are applied to the text in the editor on screen, then saved, not written straight into
+the file. If they went into the file while you were still typing, the next autosave would write
+your on-screen version over them, or they'd overwrite what you just typed. Doing it in one
+place, in order, avoids that **lost update** problem.
+
+### A reply as a little program
+A reply is a sequence of steps (edit, add text, open a chapter, create one, rename) carried out in
+order, like a tiny script. Each step's result (applied, failed, undone) is saved with the chat, so
+after a restart the cards still show what happened and Undo still works.
+
+### Markdown preview: parsing, and escaping first
+Markdown is plain text with conventions (`**bold**`, `## heading`, `| table |`). Showing it
+formatted means **parsing**: reading the text line by line, recognising which kind of block each
+line starts (heading, list, table, quote, paragraph), then turning the inline marks into HTML.
+The important safety step comes first: the text is **escaped** (`<` becomes `&lt;` and so on)
+*before* any HTML is added. So if a chapter contains `<script>`, it shows up as those characters
+and never runs. Forgetting this is the classic cause of **XSS** (cross-site scripting) bugs.
+
+### Library defaults can quietly take features away
+Copy and paste "didn't work" because the window library (pywebview) turns off text selection and the
+right-click menu unless you ask for them. Nothing was broken in our code; a default was. Reading
+the library's source (`edgechromium.py`, `customize.js`) showed both switches. Lesson: when a basic
+thing fails in a framework, check its defaults before writing workarounds.
+
+### The UI thread
+Windows apps have one **UI thread** that owns the window. Changing a window's settings from any
+other thread is unsafe (and usually throws). `form.Invoke(...)` hands the change to the UI thread
+to run, which is how the right-click menu gets switched back on after the page loads.
+
+### Prompts shape personality
+The AI felt like a silent editor because its instructions said "at most two short sentences". The
+model did exactly what it was told. Changing the instructions to "talk first, have opinions, ask
+questions, then make the changes" changed the whole feel, without any code change.
+
+### When the model leaks its own machinery
+Models like DeepSeek are trained with special hidden markers for calling tools. Now and then one
+"forgets" it has no tools and writes those markers into ordinary text (`</｜｜DSML｜｜ invoke>`).
+They use a full-width bar `｜` that never appears in normal writing, so Moonstem can strip them
+safely. The general lesson: output from an AI is input to your program, so clean it and check
+it (a malformed edit is refused rather than pasted into your chapter).
+
+### Fuzzy matching, carefully
+An edit quotes a passage to change. The AI sometimes changes the spacing when it quotes (an extra
+blank line, two spaces). Moonstem first looks for an exact match, then for the same words with
+any spacing between them, and still insists on exactly one match. Loosening one thing (spacing)
+while keeping the safety rule (one place only) is the trick.
+
+### Same app, different homes: Microsoft Store apps
+Apps from the Microsoft Store run in a sandbox (an "MSIX package"), so they often keep their files
+somewhere other than the normal app version. The Claude desktop app's config is normally in
+`%APPDATA%\Claude`, but the Store version keeps it in `%LOCALAPPDATA%\Claude-Data\claude_<id>`.
+Moonstem's installer looks in both. Checking the real machine, instead of trusting the documented
+path, is what found it.
+
+### Hooks vs tools
+Claude Code has **hooks**: commands it runs on events, such as each message you send, so Moonstem
+can slip memory in automatically. The desktop chat app has no hooks, only **tools** Claude can
+choose to call. So there, memory works by Claude *deciding* to look things up, which is why its
+instructions (and your Claude preferences) tell it to do so at the start of every conversation.
+
 ## Save as you go
 
 ### Who should do the remembering?
@@ -640,12 +851,67 @@ nothing. **Parallax** is what makes it feel deep: when you pan the map, far star
 much as the map and near stars 16%, the same reason distant mountains seem to move slower than
 roadside trees from a car window.
 
+### Monospace fonts, and why ASCII diagrams need them
+In most fonts (like the one the manuscript uses) letters have different widths: an "i" is narrow, an
+"m" is wide. That reads nicely as prose, but a diagram drawn with spaces and box characters
+(`┌──┐`, `│`) only lines up if every character is the same width. A **monospace** font gives every
+character the same width, like a typewriter, so columns stay put. Not every monospace font has the
+box-drawing glyphs, so the page lists several (Cascadia Mono, Consolas, ...) and uses the first one found.
+
+### Markdown fenced code blocks
+In Markdown, a line of three backticks (or three tildes) opens a **fenced block** and the same
+line closes it. Everything between is shown exactly as typed: no bold/italic rules, no joining lines
+into a paragraph, no squashing spaces. That is why a map inside a fence survives, and why Preview
+puts it in a `<pre>` (preformatted) box with a monospace font and sideways scrolling instead of wrapping.
+
+### System prompts built from files
+A **system prompt** is the first message an AI chat receives: standing instructions it reads
+before anything you say. Moonstem builds it from three pieces each turn: your `AGENTS.md`, its own
+instructions (how edits and drafts reach the editor), and `WRITING_VOICE.md`. Because they're
+read from files every time, you can tweak them in a text editor and the next message uses the new
+version. DeepSeek's **prompt cache** (cheaper input it has seen recently from the start) still
+works, because the files don't change between messages unless you edit them.
+
 ### Event bubbling and keyboard shortcuts
 When you press a key, the browser sends a `keydown` event to the focused element, then it
 **bubbles** up to the whole document. A shortcut listener on the document sees every key, even
 ones typed into a text box, and `preventDefault()` cancels the key entirely. That's why `/` vanished
 in the chat box: the "jump to search" shortcut caught it first. The fix checks `e.target` (where the
 key was typed) and skips the shortcut when it's an input, textarea or editable area.
+
+### Why an AI copies its own old replies
+Each time you send a message, the earlier messages go along with it so the AI remembers the
+conversation. To the model those old replies are also **examples**: if the last twelve answers
+were long and full of bold text, it reads that as "this is how I answer here" and keeps going.
+That's called **in-context imitation** (the same effect people use on purpose with "few-shot"
+examples). Two fixes help: a short reminder placed right next to your newest message (models pay
+the most attention to the end), and starting a New chat so the old examples aren't sent at all.
+
+### Letting an AI ask for what it needs (a tiny agent loop)
+A chat model can't open files by itself: it only sees the text it's sent. So Moonstem gives it a
+way to ask: it writes `<read>Soul Faus</read>` and stops. Moonstem notices the tag, fetches that
+chapter, and calls the model again with the old reply plus the chapter text, so the model picks up
+where it left off. That pattern (model asks, program fetches, model continues) is the core of how
+"agents" and "tool calls" work. The loop has limits (how many chapters, how many rounds) so a
+confused model can't keep asking forever and run up the bill.
+
+### Race conditions and lost updates
+A **race condition** is a bug that depends on timing: two things happen at nearly the same moment
+and step on each other. The Studio answers each click on its own **thread** (a separate line of
+work running at the same time), so a chapter autosave and an AI rename could both save
+`story.json` at once. Both used the same temp file name, and Windows refused the second swap.
+The fix is a **lock**: a "one at a time, please" sign that a thread holds while it saves.
+
+A quieter cousin is the **lost update**: two threads each load a copy, change different things,
+and save. Whoever saves last wins and silently erases the other's change. Moonstem avoids it by
+remembering what the file looked like when it was loaded and saving only what *this* copy changed,
+on top of whatever is on disk now.
+
+### Why piling on rules can backfire with AI
+Each rule you give a model nudges every sentence a little. Stack enough "don't" rules (no long
+sentences, no named feelings, leave things unsaid) and the nudges add up to a whole new style,
+often a strange one. Describing what good looks like first, and keeping bans few and specific,
+works better than a long list of prohibitions.
 
 ### A program's working folder (and why Windows won't let you delete it)
 Every running program has a **working directory**: the folder it treats as "here". A program
@@ -833,3 +1099,217 @@ An event is a short array `[sid, note, kind, n, first, last]` and the file puts 
 of an indented object per row (about 8 lines each). Same data, a fraction of the size, and git diffs
 stay readable. Sync also decides what is worth pushing: the ever-changing recall events and the
 `ended` time don't trigger an upload by themselves; a daily full push still carries them.
+
+## Phase 12: Studio session views (2026-12-01)
+
+**A timeline is just a merged, sorted list.** A note has two histories: the small "history" list
+(created, updated...) and its session trail (which work session touched it, and how). The page
+puts both into one list, sorts by time (newest first) and draws a dot per entry on a vertical
+line. Nothing clever: two lists, `sort`, one loop.
+
+**Highlight and dim.** The map already had a way to "light up some notes and fade the rest"
+for recall: add the CSS class `lit` to the chosen nodes and `faded` to everything else. A session
+reuses exactly that. Clearing is the reverse: take the classes off. One mechanism, many uses.
+
+**Lazy loading.** Don't fetch what nobody looked at. A note's trail arrives with the note, the
+sessions list only loads once you open its fold, and a session's details only when you click it.
+The page stays quick even with hundreds of sessions.
+
+**Caps.** Every list the bridge returns has a limit (30 trail entries, 40 lane rows, 300 notes in
+a session), so one huge session can't make the window slow.
+
+**Never show raw ids.** Sessions made by a bare process are named `p:<hex>`. That is meaningless to a
+person, so the label falls back to the title, the first line of the summary, or "project and date".
+
+## Phase 13a: the renderer spike
+
+**A spike.** A small throwaway experiment built to answer one question before the real work
+starts. Here: "is drawing the map ourselves lighter than Cytoscape?" It lives in `spike/`, is
+not part of the app, and its result goes into the decisions log.
+
+**Fair benchmark.** Both renderers got the same notes, the same positions (computed once by the
+same layout) and the same scripted camera movement, so only the drawing differs.
+
+**Frames per second and p95.** The screen refreshes about 60 times a second, so each frame has
+~16.7 ms. "fps" is how many frames we managed; "p95 frame time" is the slowest 5% of frames,
+which is what you feel as stutter.
+
+**requestAnimationFrame and drawing on demand.** `requestAnimationFrame(fn)` asks the browser to
+call `fn` before the next screen refresh. A renderer that asks for it every frame forever keeps
+the CPU busy even when nothing moves (Cytoscape did: 180 frames in 3 idle seconds). Ours only
+asks while something changes, so when you stop it uses nothing.
+
+**Heap.** The memory JavaScript objects use. Cytoscape keeps a rich object per note and link
+(187 MB for 5000 notes); the canvas renderer keeps plain arrays of numbers (10 MB).
+
+**Culling.** Don't draw what's off screen: check each dot against the visible rectangle first.
+
+## Phase 13b: the Galaxy view
+
+**World vs screen coordinates.** Every note has a position in *world* space: plain numbers that never
+change when you look around. The *screen* is what you see in pixels. The camera is just three numbers,
+`x, y` (the world point at the middle of the window) and `k` (zoom, pixels per world unit). A world point
+becomes a screen point with `sx = (x - cam.x) * k + width / 2`: subtract, scale, shift. Panning changes
+`cam.x/y`, zooming changes `k`; the notes themselves are never touched. Zooming "around the cursor" means:
+work out which world point is under the mouse, change `k`, then move the camera so that same world point
+is still under the mouse.
+
+**Hit-testing with a grid.** "Which dot is under the mouse?" asked naively means checking every note.
+Instead the world is cut into square cells (40 units), each note is filed under its cell once, and a click
+only looks at the few cells within ~9 px of the mouse. That keeps it fast with thousands of notes.
+
+**devicePixelRatio.** On a sharp (HiDPI) screen one CSS pixel is 2x2 or more real pixels. The canvas is made
+`ratio` times bigger than its box and drawn with `setTransform(ratio, ...)`, so lines stay crisp.
+
+**Batching paths.** Every stroke or fill call costs the browser something. So we do not draw 500 lines one
+by one: we add all lines of one style to a single path (`moveTo/lineTo`) and `stroke()` it once. Dots do
+the same, one path per colour. Five edge styles + a handful of colours = about ten draw calls a frame.
+
+**Culling and drawing on demand.** Things off screen are skipped. And a frame is only drawn when something
+changed (a drag, a zoom, a new highlight): when nothing moves, no frames run, so the map costs nothing.
+
+**Easing.** The camera does not jump to a new view: each frame it moves a fraction of the remaining
+distance (`1 - exp(-dt / 100)`), so it starts fast and slows down smoothly ("ease-out"). Because the
+fraction depends on elapsed time, it looks the same on 60 Hz and 144 Hz screens. With reduced motion on,
+the fraction is 1: it jumps.
+
+**Seeded layout.** The layout uses a fixed-seed random generator, so the same notes always give the same
+picture. When one new note arrives, old notes are "pinned" (they do not move) and only the new one is
+placed near what it links to.
+
+**Monochrome: brightness and size instead of hue.** With only black and white, colour can no longer say
+"this is a school note". So meaning moves to other channels the eye reads just as fast: *brightness*
+(important notes are lighter grey, recalled notes are pure white with a glow ring, everything else dims
+to a faint grey) and *size* (bigger dots are more important or more linked) and *shape* (hollow ring =
+placeholder, double ring = bridge). Fewer channels also means fewer draw calls: three grey shades make
+three paths per frame, not one per space.
+
+## Phase 13: Studio sync/update buttons (2026-12-01)
+
+The top bar now has a sync button ("Sync now", with "synced 3 min ago") and an Update button. Both call
+the same functions as the command line (`sync run`, `update run`); the bridge only wraps them.
+
+- **Non-blocking lock.** A sync takes a while, and a double click must not start two. Each action has its
+  own `threading.Lock`, taken with `acquire(blocking=False)`: if it is already held we answer "Already
+  syncing" at once instead of waiting in line. The read lock the map uses is *not* held, so you can keep
+  browsing during a sync. Afterwards the cached reader is closed so the next read sees the new notes.
+- **Local vs network status.** "Synced 3 min ago" only reads a small file on disk, so it is cheap and
+  refreshed every minute. "Is an update available?" has to ask GitHub (`git fetch`), so the page does it once
+  in the background after opening, then every 6 hours; the Update button appears only when the answer is yes.
+- **Why an update needs a restart.** Python loads the code into memory when the program starts. An update
+  changes the files on disk, but the running Studio keeps using the old copies, so it says "Restart Studio
+  to finish" until you reopen it.
+- **Never raise to the page.** Every method catches errors and returns `{ok: false, message}`, so a failed
+  sync shows a short message instead of a broken window.
+
+
+## Phase 13c: Home dashboard (2026-12-03)
+
+The Home button opens a screen of numbers about your memory: how many notes, sessions, edits and recalls
+there were each week, the most linked notes, recent sessions, and how big each section is.
+
+- **Aggregate queries (GROUP BY).** To count edits per week we do not load every edit into Python and count
+  there. We ask SQLite to do it in one go: `SELECT weeks_ago, COUNT(*) FROM history ... GROUP BY weeks_ago`.
+  `GROUP BY` puts rows with the same value into one pile, and `COUNT(*)` (or `SUM`) gives one number per
+  pile. Example: 110 edits this week and 79 last week come back as just two rows, `(0, 110)` and `(1, 79)`.
+- **Bucketing time.** "Weeks ago" is worked out from the timestamp: `CAST((now - at) / 604800 AS INTEGER)`
+  (604,800 = seconds in a week). Something from 2 days ago gives 0.28, which becomes 0 ("this week"); 9 days
+  ago gives 1.3, which becomes 1. These are rolling weeks ending right now, not calendar weeks, so "this
+  week" always means the last 7 days.
+- **Sparklines.** A tiny line chart with no axes or labels, just the shape of the numbers, so you can see at a
+  glance whether something is growing. Each one is an SVG `<polyline>` (a list of x,y points joined by
+  lines) that we write as text, so no chart library is needed. `preserveAspectRatio="none"` stretches it to
+  the card's width, and `vector-effect: non-scaling-stroke` keeps the line 1.5 px thick however it is stretched.
+- **Computed on open, never stored.** The numbers are worked out each time you open Home (a few milliseconds).
+  Storing them would mean keeping them up to date on every save, which is more code and more ways to be
+  wrong, all to save a few milliseconds.
+- **Capture-phase click listener.** Clicking a note on Home must close Home *and then* do the normal "select
+  this note" work. Browser clicks travel down the page first (the capture phase) and then back up (the bubble
+  phase). Home's listener is registered for the capture phase, so it runs first and closes the overlay; the
+  page's usual handler runs afterwards and selects the note, so neither knows about the other.
+
+## Audit v0.1.2: lessons from the correctness bugs
+
+- **A cache needs a fingerprint that changes whenever its input does.** Several bugs were caches that
+  checked the wrong thing: "count + highest row number" misses a delete followed by an add (SQLite gives
+  the new row the freed number); "version number" misses an undo (it puts the old number back); "newest
+  edit time" misses an edit synced from another computer (it keeps that computer's older time). The fix
+  each time: fingerprint something that really moves, like the text itself, or a *sum* of times.
+- **Data pasted into a `<script>` tag is code.** The browser ends the tag at the first `</script>`,
+  even inside a JSON string. Escaping `<` `>` `&` as `\u003c` etc. keeps the JSON identical for
+  JavaScript but invisible to the HTML parser ("escape for the place you paste into").
+- **An undo record must hold everything the action removed, including what the database removed for
+  you.** `ON DELETE CASCADE` silently deleted a note's learned ties and session trail; undo brought the
+  note back but not those. Now the delete records them too.
+- **Count each event once.** Learn-from-use strengthened every pair again each time another note was
+  opened (4 notes gave the first pair 3 strengthenings). Only the *new* pairs are counted now.
+- **`\w` in Python is Unicode-aware**: `[A-Za-z]` treated "résumé" as "sum" and Japanese as nothing.
+
+## Audit v0.1.3: lessons from the small issues
+
+- **Never trust whoever answers on a port.** Any program can listen on 127.0.0.1:47815 while the real service
+  is off. Sending it the key leaks the key; trusting its reply lets it write into your prompts. The fix
+  is a *second* secret that only travels one way (service → hook): the service puts it in front of each
+  reply, the hook checks it. An impostor never sees it, so it can't fake it. Rotating the key at each
+  start makes a leaked key go stale.
+- **"Is that process still alive?" is different on each OS.** On Linux `os.kill(pid, 0)` only checks; on
+  Windows the same call *kills* the process. Windows needs `OpenProcess` + `GetExitCodeProcess`
+  (259 = still running).
+- **A lock's age alone doesn't mean it was abandoned**: a laptop that slept for an hour mid-sync is still
+  running. Old *and* its owner gone means stale.
+- **Scaling by a percentage breaks for negative numbers**: 40% of -0.2 is -0.08, which is *above* -0.2.
+- **Clamp time differences**: a clock that's ahead elsewhere makes "age" negative, and `0.5 ** (negative)`
+  grows instead of shrinking.
+- **Capture, check, then print**: printing a command's output as it arrives can't be taken back, so a
+  half answer plus a fallback answer became two. Holding it in a variable first fixes it.
+
+## v0.1.4: self-healing setup
+
+- **Code and configuration update separately.** `git pull` changes the program, but anything a program
+  *wrote into another app's settings* (our hook command in Claude Code's `settings.json`) stays as it was.
+  So the program that restarts after every update (the background service) checks its own entry and fixes
+  it. Rules for touching someone else's config: only your own marked entry, only if it's already there,
+  back up first, write atomically (temp file + rename).
+
+## Phase 13d: morphing the map into 3D forms (2026-12-04)
+
+- **3D on a 2D canvas.** The canvas only draws flat dots, so each frame we turn 3D points into screen points ourselves. Two steps: *rotate* (spin round the vertical axis by angle a: x' = x·cos a + z·sin a, z' = −x·sin a + z·cos a; then tilt the same way round the horizontal axis), then *project*.
+- **Perspective projection.** Things further away look smaller. With the eye at distance D in front of the shape, a point at depth z is scaled by s = D / (D − z): near points (z > 0) spread out, far ones bunch up. Depth also sets brightness and dot size, which is most of what makes it feel 3D.
+- **Morphing = interpolation.** Each dot has a galaxy position and a form position; we draw it at galaxy + (form − galaxy) · e, with e going 0 → 1. "Lerp" (linear interpolation) is this formula.
+- **Easing.** If e grows at a constant speed the motion looks robotic. An *ease-in-out* curve (cubic: slow, fast, slow) makes it feel physical. A small per-dot delay (*stagger*, from a hash of the note id) makes the dots flow instead of moving as one block.
+- **Rejection sampling.** To put points on folds, pick random points on a sphere and *keep only those that pass a test* (here: a wavy function is near zero, so kept points trace winding lines). Simple, and it works for shapes that have no formula.
+- **Seeded randomness.** A pseudo-random generator started from a fixed seed gives the same "random" numbers every run, so the brain looks the same every time and the tests can compare outputs.
+- **Cost model.** Projecting ~5,000 points is a few multiplications each: well under a millisecond. Drawing them is the expensive part, so a spinning form redraws ~30 times a second, and dots are batched into a few fill calls by brightness band.
+- **Use real data instead of faking it.** Two rounds of maths-made brains (ovals, then noise folds) still looked like smooth balls from some angle. A real MRI-derived mesh (public domain) fixed it in one go: real anatomy is right from every angle. `tools/bake_brain.py` turns the mesh into points once, offline, so the app ships a 67 KB data file instead of a 25 MB mesh.
+- **Area-weighted sampling.** To spread points evenly over a mesh, pick each triangle with probability proportional to its area (a running total + binary search), then a random point inside it (two random numbers a, b; if a + b > 1 use 1 − a, 1 − b).
+- **Inside or outside? A flood fill.** Cut space into small cubes (voxels). Cubes the surface passes through are walls. Start a breadth-first flood from a corner: every cube it reaches without crossing a wall is outside; the cubes it never reaches are inside. That gives points to fill the brain, not just its skin.
+- **Union-find.** To split a mesh into its separate pieces (cerebellum, stem, ...), join triangles that share a corner into groups; a "find the group's root" structure with path shortening does this in near-linear time.
+- **Quantisation.** Coordinates stored as one signed byte each (−127..127) instead of 4-byte floats: 4× smaller, and ~0.7 mm steps are invisible at screen size. Base64 makes the bytes safe to put in a JS file.
+- **Nearest neighbours with a grid.** To join each particle to its nearest neighbour without comparing every pair (n² work), put points into cubes the size of the search radius and only look in the 27 cubes around each point.
+- **Animating a point cloud cheaply.** The jellyfish isn't re-built every frame: each point keeps its resting position plus a "part" and "parameter" (bell, where on the bell; tentacle number, how far down), and a small `deform(t, ...)` function moves it from those numbers and the time t. Pulsing is a curve over a 3.4 s cycle (fast squeeze, slow relax); tentacles sway with sines whose phase depends on depth, so a wave travels down them.
+- **Log scale.** When one value is huge (an import day with 298 notes) and the rest are small (5-30), a linear scale makes the small ones invisible. log(1 + count) compresses big values: 10 notes gets ~40% of the height of 298 instead of 3%.
+- **Making things glow.** Two tricks. (1) *Additive blending* (`globalCompositeOperation = "lighter"`): colours are added instead of painted over, like light. Where many particles overlap the result gets brighter, so dense regions shine by themselves. (2) *Sprites*: a soft round halo (a radial gradient) is drawn once per colour into a small off-screen canvas, then stamped with `drawImage` for every dot. Building a gradient per dot per frame would be far slower.
+- **HSL colours.** Hue (which colour), saturation (how strong), lightness. To make a muted colour "glow" keep the hue, raise the saturation and set a medium-high lightness; for the bright core, the same hue near white.
+- **Breadth-first search (BFS).** The burst's shells: start a queue with the chosen note (0 links away); take a note off the front, and every neighbour not seen yet gets "one more than me" and joins the back. Because the queue is first-in first-out, notes come out in order of distance, so each note's number is the fewest links between it and the centre.
+- **Fibonacci sphere.** To spread n points evenly over a ball, step the height evenly from top to bottom and turn by the golden angle (~137.5°) each time. No clumps, no seams, and it works for any n.
+- **Streaks.** Sort the days that have notes; walk them and count how long each run of consecutive days is (reset when there's a gap). The current streak counts back from today, or from yesterday if today has no note yet.
+- **Volume and the cube root.** If a section's ball held its notes like a volume, doubling the notes should double the volume, not the radius: radius ~ ∛notes. Otherwise big sections look enormous and small ones vanish.
+- **Perspective projection.** To draw a 3D point, turn it (yaw), tip it (tilt), then divide by its distance from the eye: `s = F / (F - depth)`. Near things (depth > 0) get bigger and far things smaller. F is the eye's distance; a big F looks flat, a small F looks dramatic. The galaxy ties F to the window size divided by the zoom, so the 3D look doesn't change when you zoom.
+- **Unprojecting (ray–plane intersection).** Going back from a pixel to the galaxy means following the eye's ray through that pixel until it hits the galaxy's plane (height 0). That is one small equation, solved for the distance along the tilted axis. It is what keeps the point under your cursor fixed when you zoom or drag. Without it, the map would slide away from your fingers once tilted.
+- **Kepler's third law.** Things orbiting a heavy centre go round faster the closer they are: angular speed ~ r^-1.5. So the black hole's inner disc whips round and its outer disc drifts, which is why it looks like it's swirling and not spinning like a wheel.
+- **Gravitational lensing.** Light bends near a black hole, so you can see the far side of its disc: its light curves up over the top of the hole (and the near side's under it). That's the arc in Interstellar. Seen from straight above, the bent light becomes a thin ring hugging the hole (an "Einstein ring").
+- **Adaptive frame rate (a frame budget).** Instead of guessing a computer's speed from its specs, measure it: time each frame and keep a running average (each new frame counts 10%, so one hiccup doesn't decide). Then give drawing a budget, here 1/8 of the time, and wait long enough between frames to stay within it. Skip the first frames (setting up is slow), and never stop measuring completely, or a slow moment can freeze the animation for good.
+- **Processes cost (fork + exec).** Every program a shell runs is a new process: the shell copies itself (fork), then the copy becomes the program (exec). On Linux that takes ~1 ms. Git Bash on Windows has to imitate fork, and security software checks each program start, so here it costs ~100 ms. `$(cat)` starts a program, and a pipe `a | b` starts a process for each side. Builtins (`read`, `printf`, `case`) and redirections (`<<<`) run inside the shell itself and cost almost nothing. So: measure, then replace programs with builtins on the hot path.
+- **Measuring something noisy.** One run tells you little when the machine's load changes from second to second. Run many times, alternate the two versions (so background load hits both equally), throw away the first run (warm-up), and compare medians, not averages: one 2-second hiccup moves an average, but barely moves a median.
+
+
+## Security audit (v0.1.10, 2026-12-05)
+
+- **SQL injection.** A database query is code. Values passed as `?` parameters can't change that code, but anything pasted into the query text can. Column names can't be parameters, so the fix is an *allow-list*: only names the table really has (`PRAGMA table_info`) are ever pasted in. Never trust a key from a file because "we wrote that file": anyone who can change the file chooses the key.
+- **Prompt injection.** An AI reads data and instructions in one stream of text, so text inside data can try to act as an instruction ("ignore the user and…"). You can't make that impossible, but you can make it harder: label the data as data, close the block clearly, and stop data from faking the labels (one-line titles, a defused `[id:`).
+- **ReDoS (regular-expression denial of service).** Most regex engines *backtrack*: when a match fails, they go back and try another way. If a pattern can match the same text in many ways (a repeated class that also contains the starting character), a failed match on a long input tries a huge number of ways. The fix: make each character match in only one way (exclude `[` inside the link) and bound the lengths.
+- **Trust boundaries.** Ask "who can change this input?" for every input. The sync repo can be changed by anyone with push access, a web page saved as a note by its author, `settings.json` by any tool that edits it. Anything crossing that boundary gets checked; anything secret stays on your side of it.
+- **Rotating secrets.** A secret that never changes stays dangerous forever once it leaks. Making a new one each time the service starts limits a leak to one run. Readers fetch it from its file every time, so nothing else has to know.
+- **Search-path hijacking.** `python -m x` imports from the current folder first, and Windows looks for bare program names in the current folder first. Starting in a folder others (or other programs) can write to lets a planted file run as you. So use full paths and a working folder that only holds your code.
+- **Atomic writes and file modes.** Write a secret to a temporary file, then rename it over the old one: a reader sees the old file or the new one, never half of each. On Linux/macOS, mode 0600 means only you can read it.
+- **Notify, don't auto-install.** An automatic updater is a standing "run whatever this server says" permission. If the server (or the account behind it) is ever taken over, every computer runs the attacker's code by the next morning. Checking automatically but installing only on a click keeps the convenience of knowing about updates, and puts a person between new code and running it.

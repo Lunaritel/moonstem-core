@@ -66,7 +66,9 @@ class Similarity:
         return math.log((n + 1) / (self._df[surface] + 0.5))
 
     def _counts(self, row, fields: dict[str, int] = FIELD_BOOST) -> dict[str, tuple[int, str]]:
-        key = (row["id"], row["version"], row["title"], tuple(fields))
+        # Keyed by the text itself, not the version number: undo puts an old version number back, so
+        # "same id + version + title" could mean different text.
+        key = (row["id"], tuple(fields), hash(tuple(row[f] or "" for f in fields)))
         if key not in self._counts_cache:
             self._counts_cache[key] = self._count_terms(row, fields)
         return self._counts_cache[key]

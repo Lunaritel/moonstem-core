@@ -19,7 +19,7 @@ import time
 import traceback
 from pathlib import Path
 
-SAVE_TOOLS = ("memory_remember", "memory_update", "memory_merge")
+SAVE_TOOLS = ("memory_remember", "memory_remember_many", "memory_update", "memory_merge")
 NUDGE = ("Moonstem check: before finishing, look at this exchange for anything lasting about the user or "
          "their projects (a fact, decision, preference, plan, person, deadline, something they're learning) "
          "that isn't in memory yet. Save it with memory_remember, or memory_update if a note already covers "
@@ -35,7 +35,7 @@ def _text_of(content) -> str | None:
         if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             return None
         texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-        return "\n".join(texts) if texts else None
+        return "\n".join(texts)        # "" for an image/attachment-only message: still the user's turn
     return None
 
 
@@ -53,7 +53,13 @@ def last_turn(transcript: Path) -> tuple[str, list[dict]]:
             for b in msg.get("content") or []:
                 if isinstance(b, dict) and b.get("type") == "tool_use" and "moonstem" in b.get("name", "") \
                         and b["name"].rsplit("__", 1)[-1] in SAVE_TOOLS:
-                    saves.append({"tool": b["name"].rsplit("__", 1)[-1], **(b.get("input") or {})})
+                    tool, inp = b["name"].rsplit("__", 1)[-1], b.get("input") or {}
+                    if tool == "memory_remember_many":          # one entry per note in the batch
+                        notes = inp.get("notes") if isinstance(inp.get("notes"), list) else []
+                        for n in reversed(notes):
+                            saves.append({"tool": "memory_remember", **(n if isinstance(n, dict) else {})})
+                    else:
+                        saves.append({"tool": tool, **inp})
         elif e.get("type") == "user" and not e.get("isMeta"):
             text = _text_of(msg.get("content"))
             if text is not None:

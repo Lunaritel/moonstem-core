@@ -15,7 +15,7 @@ added), and a conversation whose stored read position already covers the whole f
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from . import sessions as S
@@ -111,7 +111,8 @@ def _upsert(db, session: int, node: str, kind: int, n: int, first: int, last: in
 
 
 def _title(path: Path, info: dict) -> str:
-    if info["title_custom"]:
+    from .guard import find_secret
+    if info["title_custom"] and not find_secret(info["title"]):   # never store a title holding a secret
         return info["title"]
     prompts = S.first_prompts(path, 1)
     return prompts[0] if prompts else info["title"]
@@ -164,7 +165,7 @@ def apply_transcript(db, path: Path, stats: Counter, cwd_names: dict[str, str]):
 
 
 def _day(t: float) -> str:
-    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%d")
+    return datetime.fromtimestamp(t).strftime("%Y%m%d")     # your local day, as the Studio shows it
 
 
 def history_groups(db, skip: frozenset | set = frozenset()) -> list[list[tuple[str, float]]]:

@@ -152,6 +152,9 @@ class Clusterer:
         old = self._load_old(universe)
         if len(rows) < MIN_NOTES:
             with self.db:
+                ids = {o["id"] for o in old}                       # names come back when it grows again
+                self._keep_names(universe, [o for o in old if o["name"]]
+                                 + [k for k in self._kept_names(universe) if k["id"] not in ids], rows)
                 self.db.execute("DELETE FROM clusters WHERE universe = ?", (universe,))
                 self._mark_done(universe, len(rows))
             return {"universe": universe, "notes": len(rows), "clusters": 0,
@@ -292,7 +295,30 @@ class Clusterer:
             old.append({**dict(r), "members": mem})
         return old
 
+    # Names you gave to sections that no longer exist (the universe shrank under MIN_NOTES, or a re-sort
+    # found nothing similar) are parked in meta, and given back to a matching section later.
+    KEEP_NAMES_MAX = 50
+
+    def _kept_names(self, universe: str) -> list[dict]:
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (f"kept_names:{universe}",)).fetchone()
+        try:
+            return [{**k, "members": set(k["members"]), "kept": True} for k in json.loads(row[0])] if row else []
+        except (ValueError, KeyError, TypeError):
+            return []
+
+    def _keep_names(self, universe: str, named: list[dict], rows) -> None:
+        live = [{"id": k["id"], "level": k["level"], "name": k["name"], "created": k["created"],
+                 "members": sorted(set(k["members"]) & set(rows))} for k in named]
+        live = [k for k in live if k["members"]][-self.KEEP_NAMES_MAX:]
+        if not live:
+            self.db.execute("DELETE FROM meta WHERE key = ?", (f"kept_names:{universe}",))
+            return
+        self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (f"kept_names:{universe}", json.dumps(live)))
+
     def _persist(self, universe: str, flat: list[dict], members: list[tuple], old: list[dict], rows) -> list[str]:
+        kept = self._kept_names(universe)
+        old = old + [k for k in kept if k["id"] not in {o["id"] for o in old}]
         # Match each new cluster to last run's cluster with the biggest member overlap (same level).
         pairs = sorted(((jaccard(c["members"], o["members"]), i, j)
                         for i, c in enumerate(flat) for j, o in enumerate(old) if o["level"] == c["level"]),
@@ -306,6 +332,8 @@ class Clusterer:
             used_new.add(i)
             used_old.add(j)
             flat[i].update(id=old[j]["id"], name=old[j]["name"], created=old[j]["created"])
+        parked = [o for j, o in enumerate(old) if j not in used_old and o["name"]]
+        self._keep_names(universe, parked, rows)
         now = time.time()
         for c in flat:
             c.setdefault("id", uuid.uuid4().hex[:10])

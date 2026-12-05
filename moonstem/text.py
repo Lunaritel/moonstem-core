@@ -5,7 +5,9 @@ import re
 from functools import lru_cache
 from typing import Iterable
 
-TOKEN = re.compile(r"[A-Za-z0-9_]{2,}")
+# Letters and digits of any script (\w is Unicode-aware for str patterns): "résumé", "東京" and "Ελλάδα"
+# are words too. It used to be [A-Za-z0-9_], which made non-English notes unsearchable.
+TOKEN = re.compile(r"\w{2,}")
 
 # Very common words carry no meaning for search ("the", "how"...), so we drop them.
 STOP = set(
@@ -55,7 +57,27 @@ def fts_query(text: str, max_terms: int = 24) -> str:
 
 
 # ----------------------------------------------------------------------------- Phase 2
-WIKILINK = re.compile(r"\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]")       # [[Title]], [[Title|shown text]]
+# [[Title]], [[Title|shown text]]. No "[" inside and bounded lengths: a long run of "[" used to make this take
+# time growing with the square of its length (100 KB: minutes, holding the lock every memory tool waits on).
+WIKILINK = re.compile(r"\[\[([^\[\]|#\n]{1,200})(?:[#|][^\[\]\n]{0,200})?\]\]")
+MAX_TITLE = 200                 # characters
+MAX_BODY = 100_000              # characters (the longest real note is a few thousand)
+_LINE_BREAKERS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]+")
+
+
+def one_line(s: str, limit: int = MAX_TITLE) -> str:
+    """Text made safe to show on one line: newlines, tabs and control characters become single spaces, and it is
+    cut to `limit` characters. Titles go through this, so a title can't start a fake block in the recall text
+    (a newline then "## ... [id:...]") or send terminal control codes to the screen."""
+    return _LINE_BREAKERS.sub(" ", str(s or "")).strip()[:limit]
+
+
+def defuse_ids(s: str) -> str:
+    """Note text with any "[id:" written inside it made harmless (the colon becomes a look-alike ratio sign), so
+    text in a note can't pose as the header of another note, or make the hook log a recall of a note not shown."""
+    return str(s or "").replace("[id:", "[id" + chr(0x2236))
+
+
 HASHTAG = re.compile(r"(?<![\w&#/])#([A-Za-z][\w-]{1,40})")            # #biology, not C# or url#anchor
 
 

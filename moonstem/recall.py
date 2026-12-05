@@ -22,7 +22,7 @@ from collections import defaultdict
 from . import semantic as _semantic
 from .db import NODE_COLS
 from .models import Hit, Node
-from .text import est_tokens, fts_query
+from .text import defuse_ids, est_tokens, fts_query, one_line
 
 # ① routing
 ROUTE_BEAM = 3              # follow the best 3 clusters at each level, not just 1
@@ -66,8 +66,10 @@ class Recaller:
 
     # ------------------------------------------------------------------ ① route
     def _cluster_index(self, universe: str) -> dict:
-        stamp = self.db.execute("SELECT value FROM meta WHERE key = ?", (f"consolidated:{universe}",)).fetchone()
-        stamp = stamp[0] if stamp else ""
+        # re-sorted (consolidated:) or a section renamed by any program (renamed:)
+        stamp = self.db.execute("SELECT GROUP_CONCAT(key || '=' || value, ';') FROM meta WHERE key IN (?, ?)",
+                                (f"consolidated:{universe}", f"renamed:{universe}")).fetchone()
+        stamp = (stamp[0] if stamp else "") or ""
         cached = self._clusters.get(universe)
         if not cached or cached[0] != stamp:
             rows = self.db.execute("SELECT id, parent, name, auto_name, vector FROM clusters WHERE universe = ?",
@@ -107,12 +109,16 @@ class Recaller:
     # ------------------------------------------------------------------ meaning search
     def _matrix(self, universe: str):
         """All meaning-vectors of a universe as one numpy matrix (rows = notes). Cached until they change."""
+        # The fingerprint must change whenever the set of vectors or a note's kind changes. Count + highest
+        # rowid alone missed "delete the newest, then add one" (SQLite reuses that rowid) and stub edits:
+        # the sum of creation times and the latest edit time catch those.
         stamp = (universe,) + tuple(self.db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(e.rowid), 0) FROM embeddings e JOIN nodes n ON n.id = e.node_id "
-            "WHERE n.universe = ?", (universe,)).fetchone())
+            "SELECT COUNT(*), COALESCE(MAX(e.rowid), 0), TOTAL(n.created), COALESCE(MAX(n.updated), 0) "
+            "FROM embeddings e JOIN nodes n ON n.id = e.node_id WHERE n.universe = ?", (universe,)).fetchone())
         if self._mat_cache and self._mat_cache[0] == stamp:
             return self._mat_cache[1], self._mat_cache[2]
-        np = _semantic.get_embedder().np
+        emb = _semantic.get_embedder()
+        np = emb.np if emb is not None else __import__("numpy")
         ids, blobs = [], []
         for r in self.db.execute("SELECT e.node_id, e.vec FROM embeddings e JOIN nodes n ON n.id = e.node_id "
                                  "WHERE n.universe = ? AND n.kind <> 'stub'", (universe,)):
@@ -295,6 +301,8 @@ class Recaller:
                 if a not in frontier:
                     continue
                 gain = frontier[a] * w * DECAY
+                if gain <= 0:                     # a 0-weight link (or a faded tie) carries nothing: skip it
+                    continue
                 nxt[b] = max(nxt[b], gain) if COMBINE == "max" else nxt[b] + gain
                 if gain > best_source.get(b, (0, ""))[0]:
                     best_source[b] = (gain, a)
@@ -319,7 +327,7 @@ class Recaller:
         for r in self.db.execute(f"SELECT id, importance, hits, accessed, kind, space FROM nodes WHERE id IN ({ph})", top):
             if space and r["space"] != space:
                 continue
-            age_days = (now - r["accessed"]) / 86400
+            age_days = max(0.0, (now - r["accessed"]) / 86400)   # a clock ahead elsewhere: not "extra recent"
             score = (act[r["id"]]
                      + IMPORTANCE_W * r["importance"]
                      + USAGE_W * math.log1p(r["hits"])
@@ -328,7 +336,7 @@ class Recaller:
                      - (STUB_PENALTY if r["kind"] == "stub" else 0))
             scored.append((score, r["id"]))
         scored.sort(reverse=True)
-        if scored:
+        if scored and scored[0][0] > 0:              # a negative best would put the floor above everything
             floor = scored[0][0] * TAIL_CUTOFF
             scored = [x for x in scored if x[0] >= floor]
         scored = scored[:k]
@@ -370,12 +378,13 @@ class Recaller:
             came = origin.get(n.id)               # shown only for notes from a different project than this one
             if came == "scratch":                 # the desktop app's scratch folders: not a real project
                 came = None
-            head = (f"## {n.title} [id:{n.id}{', ' + n.space if n.space else ''}, {day}"
+            title = one_line(defuse_ids(n.title))    # (older notes may have a newline in the title)
+            head = (f"## {title} [id:{n.id}{', ' + n.space if n.space else ''}, {day}"
                     f"{', ' + came if came and came != (project or '') else ''}]")
             options = []
             if i < 3 and n.body and n.body.strip() != n.summary.strip():
-                options.append(f"{head}\n{n.body.strip()}")
-            options += [f"{head}\n{n.summary}", f"- {n.title} [id:{n.id}]"]
+                options.append(f"{head}\n{defuse_ids(n.body.strip())}")
+            options += [f"{head}\n{defuse_ids(n.summary)}", f"- {title} [id:{n.id}]"]
             for chunk in options:
                 cost = est_tokens(chunk) + 1
                 if used + cost <= budget:
@@ -404,29 +413,37 @@ class Recaller:
         last = self.last
         if not last or node_id not in last["ids"] or time.time() - last["at"] > USE_WINDOW:
             return
-        others = last["used"] - {node_id}
-        if others:
-            self.reinforce([node_id, *others])
+        if node_id in last["used"]:
+            return                                  # opened again: it already counted once
+        if last["used"]:
+            # only the NEW pairs (this note with each one opened before it): the pairs among the
+            # earlier notes were strengthened when they were opened, and must not grow again
+            self.reinforce(list(last["used"]), anchor=node_id)
         last["used"].add(node_id)
 
-    def reinforce(self, ids: list[str]) -> int:
-        """Strengthen the learned tie between every pair of these notes. Returns pairs touched."""
-        ids = sorted(set(ids))
+    def reinforce(self, ids: list[str], anchor: str | None = None) -> int:
+        """Strengthen the learned tie between every pair of these notes, or, given an anchor, between
+        the anchor and each of them. Returns pairs touched."""
+        rest = sorted(set(ids) - {anchor})
+        if anchor is not None:
+            pairs = [tuple(sorted((anchor, x))) for x in rest]
+        else:
+            pairs = [(a, b) for i, a in enumerate(rest) for b in rest[i + 1:]]
         now, n = time.time(), 0
         with self.db:
-            for i, a in enumerate(ids):
-                for b in ids[i + 1:]:
-                    row = self.db.execute("SELECT strength, updated FROM associations WHERE a = ? AND b = ?",
-                                          (a, b)).fetchone()
-                    strength = min(ASSOC_MAX, (_faded(row[0], row[1], now) if row else 0.0) + ASSOC_STEP)
-                    self.db.execute(
-                        "INSERT INTO associations(a, b, strength, uses, updated) VALUES (?,?,?,1,?) "
-                        "ON CONFLICT(a, b) DO UPDATE SET strength = excluded.strength, uses = uses + 1, "
-                        "updated = excluded.updated", (a, b, strength, now))
-                    n += 1
+            for a, b in pairs:
+                row = self.db.execute("SELECT strength, updated FROM associations WHERE a = ? AND b = ?",
+                                      (a, b)).fetchone()
+                strength = min(ASSOC_MAX, (_faded(row[0], row[1], now) if row else 0.0) + ASSOC_STEP)
+                self.db.execute(
+                    "INSERT INTO associations(a, b, strength, uses, updated) VALUES (?,?,?,1,?) "
+                    "ON CONFLICT(a, b) DO UPDATE SET strength = excluded.strength, uses = uses + 1, "
+                    "updated = excluded.updated", (a, b, strength, now))
+                n += 1
         return n
 
 
 def _faded(strength: float, updated: float, now: float) -> float:
     """Exponential decay: a learned tie loses half its strength every ASSOC_HALF_LIFE_DAYS unused."""
-    return strength * 0.5 ** ((now - updated) / 86400 / ASSOC_HALF_LIFE_DAYS)
+    age = max(0.0, now - updated)                 # a tie "updated in the future" (clock skew) doesn't grow
+    return min(ASSOC_MAX, strength * 0.5 ** (age / 86400 / ASSOC_HALF_LIFE_DAYS))

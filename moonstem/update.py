@@ -10,7 +10,9 @@ from GitHub. This does the safe version of `git pull`:
   - the background service notices the code changed and restarts itself, so nothing else is needed.
 
 Automatic mode (`update auto`) is started by the background service as its own process, at most once a
-day, and does nothing when it isn't eligible. Switch it off with `update off`, or MOONSTEM_NO_AUTO_UPDATE=1.
+day. It only CHECKS (notify-only, v0.1.10): it records that a new version is waiting, and Studio shows an Update
+button. Nothing is downloaded into the code folder until you click it or run `update run`, so new code never runs
+without you choosing it. Switch the check off with `update off`, or MOONSTEM_NO_AUTO_UPDATE=1.
 
 State, in ~/.moonstem:
   update-state.json   when it last checked, what changed, the last error, whether it's switched off
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -40,6 +43,16 @@ class UpdateError(Exception):
 
 def home(h: Path | None = None) -> Path:
     return Path(h) if h else _db.default_path().parent
+
+
+# Updates are only taken from the official repo. A checkout whose origin points anywhere else (a fork, a mirror,
+# an address someone changed) is left alone: an automatic update runs whatever code it downloads.
+OFFICIAL = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)Lunaritel/moonstem(?:-core)?(?:\.git)?/?",
+                      re.IGNORECASE)
+
+
+def trusted_origin(url: str) -> bool:
+    return bool(OFFICIAL.fullmatch(url.strip()))
 
 
 def code_root() -> Path:
@@ -87,8 +100,12 @@ def _out(args: list[str], root: Path) -> str:
 
 
 def _pip(root: Path) -> None:
-    """Re-run the editable install (only called when pyproject.toml changed)."""
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "-e", str(root), "--quiet"],
+    """Re-run the editable install (only called when pyproject.toml changed). Keeps the optional parts
+    that are installed here ([mcp], [studio]), so a new or changed dependency of theirs arrives too."""
+    import importlib.util
+    extras = [x for x, mod in (("mcp", "mcp"), ("studio", "webview")) if importlib.util.find_spec(mod)]
+    target = f"{root}[{','.join(extras)}]" if extras else str(root)
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-e", target, "--quiet"],
                        capture_output=True, text=True, timeout=600,
                        creationflags=NO_WINDOW if os.name == "nt" else 0)
     if r.returncode != 0:
@@ -131,8 +148,11 @@ def check(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fa
     branch = _out(["rev-parse", "--abbrev-ref", "HEAD"], root)
     if branch != BRANCH:
         return {"status": "skipped", "why": f"on branch '{branch}', not '{BRANCH}': not touching it"}
-    if _git(["remote", "get-url", "origin"], root).returncode != 0:
+    origin = _git(["remote", "get-url", "origin"], root)
+    if origin.returncode != 0:
         return {"status": "skipped", "why": "no 'origin' remote"}
+    if not trusted_origin(origin.stdout):
+        return {"status": "skipped", "why": "'origin' isn't the official Moonstem repo: not downloading code from it"}
     if _out(["status", "--porcelain", "--untracked-files=no"], root):
         return {"status": "skipped", "why": "you have uncommitted changes to tracked files"}
     f = _git(["fetch", "origin", BRANCH], root)
@@ -143,6 +163,12 @@ def check(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fa
     behind = int(_out(["rev-list", "--count", f"{old}..{new}"], root))
     ahead = int(_out(["rev-list", "--count", f"{new}..{old}"], root))
     if behind == 0:
+        if state(h).get("pip_pending") and not dry_run:
+            # the code arrived last time but its install failed (offline, a locked file): try again
+            with _Lock(h):
+                _pip(root)
+                _save_state(h, pip_pending=False)
+            return {"status": "up-to-date", "version": old[:7], "ahead": ahead, "reinstalled": True}
         return {"status": "up-to-date", "version": old[:7], "ahead": ahead}
     if ahead:
         return {"status": "skipped", "why": f"this copy has {ahead} commit(s) GitHub doesn't, and GitHub has "
@@ -155,7 +181,9 @@ def check(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fa
         if m.returncode != 0:
             raise UpdateError(f"couldn't fast-forward: {(m.stderr or m.stdout).strip()[:200]}")
         if "pyproject.toml" in changed:
+            _save_state(h, pip_pending=True)        # cleared only once the install worked
             _pip(root)
+            _save_state(h, pip_pending=False)
     return {"status": "updated", "behind": behind, "from": old[:7], "to": new[:7], "files": len(changed),
             "reinstalled": "pyproject.toml" in changed}
 
@@ -171,6 +199,8 @@ def run(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fals
     if not dry_run:
         extra = {"last_update": time.time(), "last_change": f"{r['from']} -> {r['to']}"} \
             if r["status"] == "updated" else {}
+        if r["status"] in ("updated", "up-to-date"):
+            extra["available"] = None                 # whatever was waiting is installed now
         _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None,
                     last_status=r["status"], last_why=r.get("why"), **extra)
     return r
@@ -190,11 +220,15 @@ def due(h: Path | None = None) -> bool:
 
 
 def auto(h: Path | None = None, root: Path | None = None) -> str:
-    """Background entry point. Never raises."""
+    """Background entry point: check GitHub and record whether a new version is waiting. Never installs
+    (notify-only: you choose when new code runs, in Studio or with `update run`). Never raises."""
     if not due(h):
         return "off or recent"
     try:
-        r = run(root=root, h=h)
+        r = check(root=root, h=h, dry_run=True)
+        waiting = {"behind": r["behind"], "from": r["from"], "to": r["to"]} if r["status"] == "available" else None
+        _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None,
+                    last_status=r["status"], last_why=r.get("why"), available=waiting)
         return r["status"] + (f": {r['why']}" if r.get("why") else "")
     except Exception as e:                                       # background: record, never crash
         _save_state(h, last_attempt=time.time(), last_error=str(e))
@@ -210,8 +244,12 @@ def spawn_background() -> None:
     env = dict(os.environ)
     root = str(code_root())
     env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    from .db import PATH_SETTINGS
+    for key in PATH_SETTINGS:                            # relative settings would move with the folder
+        if env.get(key) and not os.path.isabs(env[key]):
+            env[key] = os.path.abspath(env[key])
     kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-              cwd=str(home()), env=env)
+              cwd=root, env=env)          # python -m imports from its folder first: never a writable data folder
     if os.name == "nt":
         kw["creationflags"] = 0x00000008 | 0x00000200 | NO_WINDOW
     else:
@@ -242,7 +280,7 @@ def main(argv: list[str]) -> int:
             r = run(dry_run=(action == "status"))
             s = state()
             if action == "status":
-                print(f"folder: {code_root()}\nautomatic: {'on' if enabled() else 'off'}\n"
+                print(f"folder: {code_root()}\ndaily check: {'on' if enabled() else 'off'} (notify-only)\n"
                       f"last check: {_ago(s.get('last_check'))}\nlast update: {_ago(s.get('last_update'))}"
                       + (f" ({s['last_change']})" if s.get("last_change") else "")
                       + (f"\nlast error: {s['last_error']}" if s.get("last_error") else ""))

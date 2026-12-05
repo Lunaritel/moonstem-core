@@ -839,7 +839,7 @@ class InstallEndHookTest(unittest.TestCase):
     def test_installer_registers_and_removes_it(self):
         from moonstem import daemon, desktop, install, opencode, semantic
         other = {"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "other-tool end", "timeout": 10}]}],
-                           "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "otherapp-hook", "timeout": 10}]}]},
+                           "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "orca-hook", "timeout": 10}]}]},
                  "theme": "dark"}
         ok = subprocess.CompletedProcess([], 0, "", "")
         with tempfile.TemporaryDirectory() as home:

@@ -5,45 +5,54 @@
 
 const SNAP = window.__MOONSTEM_SNAPSHOT__ || null;
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const STAR = {
-  school: "#93aaff", hobbies: "#f2a7c6", habits: "#93dcc0", projects: "#d4d8ef", writing: "#ffc79a", unsorted: "#a9adbb",
-  character: "#ff9fc8", place: "#8fe6c6", group: "#c3a6ff", object: "#ffc79a", creature: "#ff8f8f",
-  event: "#8fb3ff", rule: "#f0e68c", note: "#b9bdc7",
+// Pure black and white: meaning is carried by brightness and size, never by hue.
+// Each top-level section gets its own soft colour (sub-sections share their parent's). The hue comes from
+// the section id, so a section keeps its colour when notes change. Notes outside any section stay grey-white.
+const TOP_OF = new Map();                              // cluster id -> its top-level cluster id (filled in loadGraph)
+function hueOf(id) { let h = 0; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return (h * 137.508) % 360; }
+const clusterColor = (cid, light = 70) => `hsl(${hueOf(TOP_OF.get(cid) || cid).toFixed(0)}, 48%, ${light}%)`;
+const starColor = (n) => {
+  const light = n.importance >= 0.7 ? 78 : n.importance >= 0.4 ? 70 : 62;
+  if (n.cluster && TOP_OF.has(n.cluster)) return clusterColor(n.cluster, light);
+  return `hsl(0, 0%, ${light + 6}%)`;
 };
-// Each link gets a small, fixed bend (from its id, so it never jumps between redraws).
-const CURVE_LIMIT = 1500;
-function bendFor(key) {
-  let h = 0;
-  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
-  const t = ((h >>> 0) % 1000) / 1000;                     // 0..1
-  return (t < 0.5 ? -1 : 1) * (8 + 22 * Math.abs(t - 0.5) * 2);
-}
-const starColor = (n) => STAR[n.space || ""] || STAR[n.kind || ""] || STAR.unsorted;
-const COLORS = { node: "#c3c8e0", nodeHot: "#ffffff", stub: "#7a7f92", edge: "#5d6378", edgeStrong: "#9aa1b8",
-                 accent: "#f3d27a", cluster1: "#12141c", cluster2: "#1a1d27", label: "#c4c8d6",
-                 faint: "#8f94a6", ground: "#08090e", text: "#f5f6fa", adjacent: "#aab5ff", section: "#7d8296" };
+const COLORS = { stub: "#d8d8d8", text: "#ffffff", ground: "#000000" };
 
 // ------------------------------------------------------------------------------- data access
 const api = SNAP ? {
   overview: async () => SNAP.overview,
   graph: async (u) => SNAP.graphs[u] || { notes: [], edges: [], clusters: [], stats: {}, stamp: "" },
   note: async (id) => SNAP.notes[id],
+  sessions: async (u) => (SNAP.sessions || {})[u] || [],
+  session: async (sid, u) => (SNAP.session || {})[`${u}/${sid}`] || { error: "no such session" },
   recall: async (q) => (SNAP.recall && SNAP.recall.query === q ? SNAP.recall : { query: q, hits: [], context: "", tokens: 0, budget: 1500 }),
   stamp: async (u) => (SNAP.graphs[u] || {}).stamp || "",
   rename_cluster: async (id, name) => ({ id, name }),
   create_world: async () => ({ error: "Not available in a snapshot" }),
+  sync_info: async () => ({ configured: false }),
+  sync_now: async () => ({ ok: false, message: "Not available in a snapshot" }),
+  update_info: async () => ({ available: false }),
+  update_now: async () => ({ ok: false, message: "Not available in a snapshot", updated: false, restart_needed: false }),
+  dashboard: async (u) => (SNAP.dashboard || {})[u] || null,
 } : {
   overview: () => window.pywebview.api.overview(),
   graph: (u) => window.pywebview.api.graph(u),
   note: (id) => window.pywebview.api.note(id),
+  sessions: (u) => window.pywebview.api.sessions(u, 40),
+  session: (sid, u) => window.pywebview.api.session(sid, u),
   recall: (q, u) => window.pywebview.api.recall(q, u, 1500),
   stamp: (u) => window.pywebview.api.stamp(u),
   rename_cluster: (id, name) => window.pywebview.api.rename_cluster(id, name),
   create_world: (name, description) => window.pywebview.api.create_world(name, description),
+  sync_info: () => window.pywebview.api.sync_info(),
+  sync_now: () => window.pywebview.api.sync_now(),
+  update_info: (check) => window.pywebview.api.update_info(!!check),
+  update_now: () => window.pywebview.api.update_now(),
+  dashboard: (u) => window.pywebview.api.dashboard(u),
 };
 
 const state = { universe: "real", overview: null, graph: null, selected: null, recall: null,
-                filter: null, focusCluster: null, positions: {} };
+                filter: null, focusCluster: null, positions: {}, session: null, lane: null };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (n) => Number(n || 0).toLocaleString("en-US");
@@ -71,360 +80,58 @@ function ago(ts) {
 }
 
 // ------------------------------------------------------------------------------- the canvas
-cytoscape.use(cytoscapeFcose);   // fCoSE: force layout that keeps nested sections from overlapping
-// Zoom-dependent sizes are style functions that read VIEW, so a zoom only re-evaluates them
-// (cy.style().update()) instead of adding new style rules each time, which piled up before.
-const VIEW = { z: 1, layout: false };
-const markScale = () => 1.6 * Math.sqrt(VIEW.z) / VIEW.z;   // dots and links shrink only partly when you zoom out
-const perZoom = (px) => () => (VIEW.layout ? px : px / VIEW.z);   // labels: one on-screen size (map size during layout)
-const cy = cytoscape({
-  container: $("cy"),
-  minZoom: 0.15,
-  maxZoom: 3.5,
-  boxSelectionEnabled: false,
-  userZoomingEnabled: false,          // the wheel moves the page; Ctrl+wheel / pinch zooms (see below)
-  autoungrabify: true,                // dragging anywhere, even on a note, moves the whole page
-  style: [
-    { selector: "node.note", style: {
-      "width": (n) => n.data("size") * markScale(), "height": (n) => n.data("size") * markScale(), "background-color": "data(color)",
-      "background-opacity": 0.92, "underlay-color": "data(color)", "underlay-opacity": 0.16, "underlay-shape": "ellipse",
-      "underlay-padding": () => 2 * markScale(),
-      "label": "", "color": COLORS.label, "font-family": "Inter, system-ui, sans-serif",
-      "font-size": perZoom(12), "font-weight": 500, "text-valign": "bottom", "text-margin-y": perZoom(5),
-      "text-wrap": "ellipsis", "text-max-width": perZoom(160),
-      "text-outline-width": perZoom(3), "text-outline-color": COLORS.ground, "text-outline-opacity": 1,
-      "transition-property": "background-color, opacity, border-width",   // never size: it changes on every zoom step
-      "transition-duration": REDUCED ? 0 : 220,
-    } },
-    { selector: "node.note.labelled, node.note.hover, node.note.selected", style: { "label": "data(label)" } },
-    { selector: "node.stub", style: { "background-opacity": 0, "border-width": 1.5, "border-color": COLORS.stub, "color": COLORS.faint } },
-    { selector: "node.bridge", style: { "outline-width": 1.5, "outline-color": COLORS.text, "outline-offset": 3 } },
-    { selector: "node.hub", style: {
-      "width": 1, "height": 1, "background-opacity": 0, "border-width": 0, "events": "no",
-      "label": "", "color": COLORS.section, "font-family": "Inter, system-ui, sans-serif", "font-size": 13,
-      "font-weight": 600, "text-valign": "center", "text-halign": "center", "text-transform": "uppercase",
-      "z-index": 0, "transition-property": "opacity", "transition-duration": REDUCED ? 0 : 220,
-    } },
-    { selector: "node.seclabel", style: {
-      "width": 1, "height": 1, "background-opacity": 0, "border-width": 0, "events": "no", "label": "data(label)",
-      "color": COLORS.section, "font-family": "Inter, system-ui, sans-serif", "font-size": perZoom(11), "font-weight": 600,
-      "text-transform": "uppercase", "text-valign": "top", "text-halign": "center", "z-index": 1,
-      "transition-property": "opacity", "transition-duration": REDUCED ? 0 : 220,
-    } },
-    { selector: "node.seclabel.faded", style: { "opacity": 0.3 } },
-    { selector: "node.seclabel.muted", style: { "label": "" } },
-    { selector: "node.note.pulse", style: { "border-width": 3, "border-color": COLORS.accent } },
-    { selector: "edge", style: {
-      "width": (e) => (0.6 + (e.data("weight") || 0)) * 0.7 * markScale(), "line-color": "data(color)", "curve-style": "straight",
-      "opacity": 0.32, "transition-property": "line-color, opacity, width", "transition-duration": REDUCED ? 0 : 220,
-    } },
-    { selector: "edge.curved", style: {          // gentle arcs, like threads (only on smaller maps: curves cost more to draw)
-      "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
-    { selector: "edge.strong", style: { "opacity": 0.55, "width": (e) => (1.1 + 1.3 * (e.data("weight") || 0)) * 0.7 * markScale() } },
-    { selector: "node.note.hover", style: { "color": COLORS.text, "background-color": COLORS.nodeHot, "z-index": 20 } },
-    { selector: "node.note.selected", style: { "border-width": 2, "border-color": COLORS.text, "background-color": COLORS.nodeHot, "color": COLORS.text, "z-index": 30 } },
-    { selector: "node.note.neighbor", style: { "color": COLORS.text, "background-color": COLORS.adjacent } },
-    { selector: "edge.neighbor", style: { "line-color": COLORS.adjacent } },
-    { selector: ".faded", style: { "opacity": 0.14 } },
-    { selector: "node.hub.faded", style: { "opacity": 0.35 } },
-    { selector: "edge.tether, edge.tether.faded, edge.tether.lit", style: { "opacity": 0, "events": "no", "width": 0.1 } },   // last: always invisible
-    { selector: "node.note.lit", style: { "background-color": COLORS.accent, "underlay-color": COLORS.accent, "underlay-opacity": 0.35,
-      "color": COLORS.text, "opacity": 1, "z-index": 25 } },
-    { selector: "node.note.hover, node.note.selected", style: { "underlay-opacity": 0.32 } },
-    { selector: "edge.lit", style: { "line-color": COLORS.accent, "opacity": 0.9, "width": () => 1.6 * markScale(), "z-index": 24 } },
-  ],
+// The map is drawn by galaxy.js (one <canvas>, no library). Studio only hands it data and tells it what to light up.
+let onGalaxyView = null;        // set by the starfield below: it follows the map's pan and zoom
+const G = Galaxy.create($("galaxy"), {
+  reduced: REDUCED,
+  colorOf: (n) => (n.stub ? COLORS.stub : starColor(n)),
+  sizeOf: noteSize,
+  onSelectNote: (id) => select({ type: "note", id }),
+  onSelectCluster: (cid) => toggleCluster(cid),
+  onBackground: () => select(null),
+  onView: (v) => { if (onGalaxyView) onGalaxyView(v); },
 });
-
-// Dots scale with the map, like stars in a star chart: zoomed out they become a fine point cloud,
-// zoomed in they grow. Labels keep one on-screen size at every zoom (like a map). Which labels show is decided
-// by greedy collision culling: notes in priority order (selected, recalled, important, well
-// connected) each get their label only if it doesn't overlap a label already placed.
-const measure = document.createElement("canvas").getContext("2d");
-const textWidth = (t) => { measure.font = '500 12px Inter, system-ui, sans-serif'; return measure.measureText(t).width; };
-
-function updateLabels() {
-  restyleForZoom();
-  placeSectionLabels();
-  placeLabels();
-}
-
-// Measured label widths are kept, so each label's text is measured once, not on every zoom.
-const widthCache = new Map();
-function labelWidth(t, upper) {
-  const k = (upper ? "U" : "") + t;
-  let w = widthCache.get(k);
-  if (w === undefined) { w = textWidth(upper ? t.toUpperCase() : t); widthCache.set(k, w); }
-  return w;
-}
-// A grid of 64 px cells: a new label is only checked against the boxes in the cells it touches,
-// not against every box placed so far.
-function boxGrid() {
-  const cells = new Map(), S = 64;
-  const each = (b, f) => {
-    for (let gx = Math.floor(b.x1 / S); gx <= Math.floor(b.x2 / S); gx++)
-      for (let gy = Math.floor(b.y1 / S); gy <= Math.floor(b.y2 / S); gy++) if (f(gx + "," + gy)) return true;
-    return false;
-  };
-  return {
-    add: (b) => { each(b, (k) => { let c = cells.get(k); if (!c) cells.set(k, (c = [])); c.push(b); }); },
-    hits: (a, id) => each(a, (k) => (cells.get(k) || []).some((b) => b.owner !== id && a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1)),
-  };
-}
-
-function placeLabels() {
-  const nodes = cy.nodes(".note");
-  const pri = (n) => (n.hasClass("selected") ? 1000 : 0) + (n.hasClass("lit") ? 500 : 0) + (n.hasClass("neighbor") ? 200 : 0)
-                     + n.data("importance") * 10 + Math.min(10, n.data("degree") * 2);
-  const vw = cy.width(), vh = cy.height(), M = 40, z = cy.zoom();
-  const grid = boxGrid();
-  // every dot on screen is an obstacle too, so a label never sits on top of another note; off-screen
-  // notes are skipped (nobody sees their labels)
-  const items = [];
-  nodes.forEach((n) => {
-    const p = n.renderedPosition();
-    if (p.x < -M || p.x > vw + M || p.y < -M || p.y > vh + M) { items.push({ n, off: true }); return; }
-    const r = n.renderedWidth() / 2;
-    grid.add({ x1: p.x - r - 2, x2: p.x + r + 2, y1: p.y - r - 2, y2: p.y + r + 2, owner: n.id() });
-    items.push({ n, p, r, pri: pri(n) });
-  });
-  const shown = boxGrid(), geo = sectionGeometry();
-  cy.nodes(".seclabel").filter((l) => geo.get(l.data("cid")))
-    .sort((a, b) => geo.get(b.data("cid")).count - geo.get(a.data("cid")).count)
-    .forEach((l) => {
-      const p = l.renderedPosition(), w = labelWidth(l.data("label"), true) * 0.95 + 8;
-      const box = { x1: p.x - w / 2, x2: p.x + w / 2, y1: p.y - 16, y2: p.y + 2, owner: l.id() };
-      const clash = shown.hits(box, l.id());
-      l.toggleClass("muted", clash);
-      if (!clash) { shown.add(box); grid.add(box); }
-    });
-  items.sort((a, b) => (b.pri || 0) - (a.pri || 0));
-  cy.batch(() => {
-    for (const it of items) {
-      const n = it.n;
-      let keep = n.hasClass("selected");
-      if (!it.off && !keep && (z >= LABEL_ZOOM || n.hasClass("lit"))) {
-        // only the selected note always shows; zoomed far out, only recalled notes keep a name (the sections name the rest)
-        const w = Math.min(160, labelWidth(n.data("label"))) + 6, top = it.p.y + it.r + 4;
-        const box = { x1: it.p.x - w / 2, x2: it.p.x + w / 2, y1: top, y2: top + 16, owner: n.id() };
-        keep = !grid.hits(box, n.id());
-        if (keep) grid.add(box);
-      }
-      if (n.hasClass("labelled") !== keep) { n.toggleClass("labelled", keep); n.toggleClass("unlabelled", !keep); }
-    }
-  });
-}
-function restyleForZoom() {
-  VIEW.z = cy.zoom();
-  cy.style().update();
-}
-// While a zoom is moving, nothing is restyled: the map just scales, which is the cheapest frame there is.
-// Dot sizes, label sizes and which labels show catch up once it has been still for a moment.
-let labelTimer = null;
-cy.on("zoom", () => {
-  clearTimeout(labelTimer);
-  labelTimer = setTimeout(updateLabels, 140);
-});
-
-const LABEL_ZOOM = 0.45;
-function noteSize(n) {                                 // map units: about 3-8.5 px at 100% zoom
+function noteSize(n) {                                 // map units: about 3-8.5 across at 100% zoom
   if (n.stub) return 3;
   return +(3 + n.importance * 2.5 + Math.min(3, Math.sqrt(n.degree) * 1.1)).toFixed(1);
 }
 
-// Every element has a stable id, so a refresh can change just what changed (no full redraw).
-function buildElements(g) {
-  const els = [];
-  const clusterIds = new Set(g.clusters.map((c) => c.id));
-  for (const c of g.clusters) {                          // a section: an invisible hub, its name floating faintly
-    els.push({ group: "nodes", classes: `hub${c.parent && clusterIds.has(c.parent) ? "" : " top"}`,
-               data: { id: `h:${c.id}`, label: c.name, cid: c.id } });
-    if (c.parent && clusterIds.has(c.parent))
-      els.push({ group: "edges", classes: "tether", data: { color: "#000000", id: `t:h:${c.id}`, source: `h:${c.id}`, target: `h:${c.parent}` } });
-  }
-  for (const c of g.clusters) {
-    if (!(c.parent && clusterIds.has(c.parent)))
-      els.push({ group: "nodes", classes: "seclabel", data: { id: `l:${c.id}`, label: c.name, cid: c.id } });
-  }
-  const loose = g.clusters.length ? g.notes.filter((n) => !n.cluster || !clusterIds.has(n.cluster)) : [];
-  if (loose.length > 1) {
-    els.push({ group: "nodes", classes: "hub", data: { id: "h:__loose", label: "", cid: "__loose" } });
-    els.push({ group: "nodes", classes: "seclabel", data: { id: "l:__loose", label: "Not in a section yet", cid: "__loose" } });
-  }
-  for (const n of g.notes) {
-    els.push({ group: "nodes", classes: ["note", n.stub && "stub", n.bridge && "bridge"].filter(Boolean).join(" "),
-               data: { id: n.id, label: n.title, size: noteSize(n), space: n.space, kind: n.kind, importance: n.importance,
-                       color: n.stub ? COLORS.stub : starColor(n),
-                       degree: n.degree, cluster: n.cluster || null, updated: n.updated },
-               position: state.positions[n.id] ? { ...state.positions[n.id] } : undefined });
-    const home = n.cluster && clusterIds.has(n.cluster) ? n.cluster : (loose.length > 1 ? "__loose" : null);
-    if (home)                                             // the pull that keeps a section together, instead of a box
-      els.push({ group: "edges", classes: "tether", data: { color: "#000000", id: `t:${n.id}`, source: n.id, target: `h:${home}` } });
-  }
-  const seen = {};
-  const tint = {};                                        // each link takes its source note's colour, faintly
-  for (const n of g.notes) tint[n.id] = n.stub ? COLORS.stub : starColor(n);
-  const curved = g.edges.length <= CURVE_LIMIT;           // arcs look like threads, but cost more to draw
-  for (const e of g.edges) {
-    const key = `e:${e.source}>${e.target}:${e.rel}`;
-    seen[key] = (seen[key] || 0) + 1;
-    const cls = [e.origin === "auto" ? "" : "strong", curved ? "curved" : ""].filter(Boolean).join(" ");
-    els.push({ group: "edges", classes: cls,
-               data: { id: seen[key] > 1 ? `${key}#${seen[key]}` : key, source: e.source, target: e.target, weight: e.weight, rel: e.rel,
-                       bend: bendFor(key), color: tint[e.source] || COLORS.edge } });
-  }
-  return els;
-}
-
 // the notes of a section (and of its sub-sections)
-function clusterNotes(cid) {
-  if (cid === "__loose") {
-    const known = new Set(state.graph.clusters.map((k) => k.id));
-    return cy.nodes(".note").filter((n) => !known.has(n.data("cluster")));
-  }
+function clusterNoteIds(cid) {
   const ids = new Set([cid, ...state.graph.clusters.filter((k) => k.parent === cid).map((k) => k.id)]);
-  return cy.nodes(".note").filter((n) => ids.has(n.data("cluster")));
+  return state.graph.notes.filter((n) => ids.has(n.cluster)).map((n) => n.id);
 }
-
-// each section's name sits just above its group of notes. Where each group is only changes when notes
-// move or are added, so its bounding box is worked out once and kept until then.
-let SECTION_GEO = null;
-cy.on("add remove position", () => { SECTION_GEO = null; });
-function sectionGeometry() {
-  if (SECTION_GEO) return SECTION_GEO;
-  SECTION_GEO = new Map();
-  cy.nodes(".seclabel").forEach((l) => {
-    const group = clusterNotes(l.data("cid"));
-    SECTION_GEO.set(l.data("cid"), group.length ? { bb: group.boundingBox({ includeLabels: false }), count: group.length } : null);
-  });
-  return SECTION_GEO;
-}
-function placeSectionLabels() {
-  const z = cy.zoom(), geo = sectionGeometry();
-  cy.batch(() => {
-    cy.nodes(".seclabel").forEach((l) => {
-      const g = geo.get(l.data("cid"));
-      if (!g) { l.style("display", "none"); return; }
-      l.style("display", "element");
-      l.position({ x: (g.bb.x1 + g.bb.x2) / 2, y: g.bb.y1 - 10 / z });
-    });
-  });
-  SECTION_GEO = geo;          // moving the labels themselves doesn't change the groups
-}
-
-function runLayout(keep) {
-  const notes = cy.nodes(".note");
-  if (!notes.length) return;
-  // lay out with every label showing, so the layout reserves room for them; extras hide afterwards
-  VIEW.layout = true;
-  cy.style().update();
-  notes.addClass("labelled");
-  const layout = cy.elements().not(".seclabel").layout({
-    name: "fcose", quality: "proof", randomize: !keep, animate: keep && !REDUCED, animationDuration: 500,
-    fit: !keep, padding: 56, nodeDimensionsIncludeLabels: true, uniformNodeDimensions: false,
-    packComponents: true, nodeRepulsion: (n) => (n.hasClass("hub") ? 1500 : 3800),
-    idealEdgeLength: (e) => (e.hasClass("tether") ? 34 : 48), edgeElasticity: (e) => (e.hasClass("tether") ? 0.8 : 0.45),
-    gravity: 0.5, gravityRange: 2.4, numIter: 2600,
-    tile: true, tilingPaddingVertical: 10, tilingPaddingHorizontal: 12, nodeSeparation: 36, componentSpacing: 70,
-  });
-  layout.one("layoutstop", () => {
-    cy.nodes(".note, .hub").forEach((n) => { state.positions[n.id()] = { ...n.position() }; });
-    notes.removeClass("labelled");
-    VIEW.layout = false;
-    if (!keep) fitAll(false);
-    updateLabels();
-  });
-  layout.run();
-}
-
 function fitAll(animate = true) {
-  const target = state.focusCluster ? clusterNotes(state.focusCluster) : cy.nodes(".note");
-  if (!target.length) return;
-  if (animate && !REDUCED) cy.animate({ fit: { eles: target, padding: 70 }, duration: 380, easing: "ease-out-cubic" });
-  else cy.fit(target, 70);
+  G.fit(state.focusCluster ? clusterNoteIds(state.focusCluster) : null, animate);
 }
+function toggleCluster(cid) {
+  state.focusCluster = state.focusCluster === cid ? null : cid;
+  renderSidebar();
+  select(state.focusCluster ? { type: "cluster", id: cid } : null);
+  fitAll();
+}
+
 
 // ------------------------------------------------------------------------------- loading
 async function loadGraph(keepPositions) {
-  const g = await api.graph(state.universe);
-  const newIds = g.notes.filter((n) => !state.positions[n.id]).map((n) => n.id);
+  const u = state.universe;
+  const g = await api.graph(u);
+  if (u !== state.universe) return;                       // switched worlds while this was loading: drop it
   state.graph = g;
-  // place new notes next to something they link to, so the map grows instead of reshuffling
-  if (keepPositions && newIds.length) {
-    for (const id of newIds) {
-      const e = g.edges.find((x) => (x.source === id && state.positions[x.target]) || (x.target === id && state.positions[x.source]));
-      const anchor = e ? state.positions[e.source === id ? e.target : e.source] : null;
-      if (anchor) state.positions[id] = { x: anchor.x + (Math.random() - 0.5) * 60, y: anchor.y + (Math.random() - 0.5) * 60 };
-    }
-  }
-  const els = buildElements(g);
-  if (!keepPositions || !cy.nodes(".note").length) {
-    cy.batch(() => { cy.elements().remove(); cy.add(els); });
-    runLayout(false);
-  } else {
-    const changed = applyDiff(els);
-    const unplaced = cy.nodes(".note, .hub").filter((n) => !state.positions[n.id()]);
-    if (unplaced.length > 3) runLayout(true);             // lots of new notes: settle them gently
-    else {
-      unplaced.forEach((n) => {                          // a few: drop each next to its section or a linked note
-        const near = n.hasClass("hub") ? cy.nodes(".note").filter((x) => x.data("cluster") === n.data("cid")) :
-          n.neighborhood("node").filter((x) => state.positions[x.id()]);
-        const c = near.length ? near.boundingBox() : cy.extent();
-        const pos = { x: (c.x1 + c.x2) / 2 + (Math.random() - 0.5) * 40, y: (c.y1 + c.y2) / 2 + (Math.random() - 0.5) * 40 };
-        n.position(pos);
-        state.positions[n.id()] = pos;
-      });
-      updateLabels();
-    }
-    pulse(changed);
-  }
+  TOP_OF.clear();
+  const parentOf = new Map(g.clusters.map((c) => [c.id, c.parent]));
+  for (const c of g.clusters) { let t = c.id, hops = 0; while (parentOf.get(t) && hops++ < 8) t = parentOf.get(t); TOP_OF.set(c.id, t); }
+  const had = keepPositions && Object.keys(state.positions).length > 0;
+  if (had) G.setPositions(state.positions);
+  // keeping positions: notes that already exist stay where they are; new ones land next to what they link to
+  const diff = G.setData(g.notes, g.edges, g.clusters, { keepPositions: !!had });
+  state.positions = G.getPositions();
+  if (had) G.pulse(diff.changed);                       // a short white ring on just the notes that are new or changed
   renderEmpty();
   renderSidebar();
   renderMeta();
   applyHighlights();
-  if (state.selected && !g.notes.some((n) => n.id === state.selected.id)) state.selected = null;
-}
-
-// Change only what differs from what's on screen. Returns the notes that are new or changed.
-function applyDiff(els) {
-  const want = new Map(els.map((e) => [e.data.id, e]));
-  const changed = [], added = [];
-  // leaving is quicker than arriving: gone notes fade out in 150 ms, then go
-  const gone = cy.elements().filter((el) => !want.has(el.id()));
-  if (REDUCED) gone.remove();
-  else gone.animate({ style: { opacity: 0 } }, { duration: 150, easing: "ease-out-cubic", complete: () => gone.remove() });
-  cy.batch(() => {
-    for (const e of els) {
-      const el = cy.getElementById(e.data.id);
-      if (!el.length) {
-        added.push(cy.add(e));
-        if (e.group === "nodes" && e.classes.includes("note")) changed.push(e.data.id);
-        continue;
-      }
-      if (e.group === "nodes") {
-        const before = el.data("updated");
-        el.data(e.data);
-        el.classes(e.classes);
-        if (e.classes.includes("note") && before !== e.data.updated) changed.push(e.data.id);
-      } else {
-        el.data({ weight: e.data.weight, rel: e.data.rel });
-        el.classes(e.classes);
-      }
-    }
-  });
-  // new things fade in (ease-out, 240 ms) instead of popping into place
-  const fresh = cy.collection(added).not(".tether, .hub");
-  if (fresh.length && !REDUCED) {
-    fresh.style("opacity", 0);
-    fresh.animate({ style: { opacity: 1 } }, { duration: 240, easing: "ease-out-cubic", complete: () => fresh.removeStyle("opacity") });
-  }
-  return cy.collection(changed.map((id) => cy.getElementById(id)));
-}
-
-// a short gold ring on just the notes that changed
-function pulse(nodes) {
-  if (!nodes.length || REDUCED) return;
-  nodes.addClass("pulse");
-  setTimeout(() => nodes.removeClass("pulse"), 1400);
+  if (state.selected && state.selected.type === "note" && !g.notes.some((n) => n.id === state.selected.id)) state.selected = null;
 }
 
 async function switchUniverse(name) {
@@ -433,61 +140,47 @@ async function switchUniverse(name) {
   state.selected = null;
   state.filter = null;
   state.focusCluster = null;
+  state.session = null;
+  state.lane = null;
   $("switcher-name").textContent = universeLabel(name);
   $("switcher-kind").textContent = name === "real" ? "Universe" : "Fictional world";
   closeMenu();
   await loadGraph(false);
+  if (HOME.open) loadHome();
   if ($("ask-input").value.trim()) await runRecall($("ask-input").value.trim());
   else renderPanel();
 }
 
 // ------------------------------------------------------------------------------- highlights
+// What lights up: a recall (hits white, the notes it came "via" kept visible), a session's notes, a space filter, and the
+// selected note with its neighbours. Everything else dims.
 function applyHighlights() {
-  setTimeout(placeLabels, 0);
-  cy.batch(() => {
-    cy.elements().removeClass("faded lit selected neighbor hover");
-    const r = state.recall;
-    if (r && r.query) {
-      const lit = new Set(r.hits.map((h) => h.id));
-      const titleToId = new Map(state.graph.notes.map((n) => [n.title, n.id]));
-      cy.elements().addClass("faded");
-      for (const h of r.hits) {
-        const node = cy.getElementById(h.id);
-        node.removeClass("faded").addClass("lit");
-        for (const w of h.why) {                         // "via <title>": light the link the energy used
-          if (!w.startsWith("via ")) continue;
-          const src = titleToId.get(w.slice(4));
-          if (!src) continue;
-          cy.getElementById(src).removeClass("faded");
-          cy.edges().filter((e) => (e.source().id() === src && e.target().id() === h.id) ||
-                                   (e.target().id() === src && e.source().id() === h.id))
-            .removeClass("faded").addClass("lit");
-        }
-      }
-      cy.edges().filter((e) => lit.has(e.source().id()) && lit.has(e.target().id())).removeClass("faded").addClass("lit");
-      return;
+  const o = { lit: null, show: null, pairs: [], selected: state.selected && state.selected.type === "note" ? state.selected.id : null };
+  const r = state.recall;
+  if (r && r.query) {
+    o.lit = new Set(r.hits.map((h) => h.id));
+    const titleToId = new Map(state.graph.notes.map((n) => [n.title, n.id]));
+    for (const h of r.hits) for (const w of h.why) {   // "via <title>": light the link the energy used
+      if (!w.startsWith("via ")) continue;
+      const src = titleToId.get(w.slice(4));
+      if (src) o.pairs.push([src, h.id]);
     }
-    if (state.filter) {
-      const keep = cy.nodes(".note").filter((n) => (state.filter.type === "space" ? n.data("space") === state.filter.value : n.data("kind") === state.filter.value));
-      cy.elements().addClass("faded");
-      keep.removeClass("faded");
-      keep.connectedEdges().filter((e) => keep.contains(e.source()) && keep.contains(e.target())).removeClass("faded");
-    }
-    if (state.selected) {
-      const node = cy.getElementById(state.selected.id);
-      node.addClass("selected").removeClass("faded");
-      node.neighborhood().not(".hub, .tether, .seclabel").removeClass("faded").addClass("neighbor");
-    }
-  });
+  } else if (state.session) {
+    o.lit = new Set(state.session.notes.map((x) => x.id));
+  } else if (state.filter) {
+    o.show = new Set(state.graph.notes.filter((n) => (state.filter.type === "space" ? n.space === state.filter.value : n.kind === state.filter.value)).map((n) => n.id));
+  }
+  G.highlight(o);
 }
+
 
 // ------------------------------------------------------------------------------- sidebar + meta
 // the map sidebar: which blocks are folded (remembered), the section search, "Show all"
 const SIDE_TOP = 8;
 const SIDE = { query: "", all: false };
 function applyFolds() {
-  for (const name of ["sections", "spaces"]) {
-    const open = recalled(`moonstem.fold.${name}`) !== "closed";
+  for (const name of ["sections", "spaces", "sessions"]) {
+    const open = name === "sessions" ? recalled("moonstem.fold.sessions") === "open" : recalled(`moonstem.fold.${name}`) !== "closed";
     document.querySelector(`[data-fold="${name}"]`).setAttribute("aria-expanded", String(open));
     $(`${name}-body`).hidden = !open;
   }
@@ -498,6 +191,7 @@ document.addEventListener("click", (e) => {
     const name = head.dataset.fold, open = head.getAttribute("aria-expanded") !== "true";
     remember(`moonstem.fold.${name}`, open ? "open" : "closed");
     applyFolds();
+    if (name === "sessions" && open) loadLane();
     return;
   }
   if (e.target.closest("[data-show-all]")) { SIDE.all = !SIDE.all; renderSidebar(); }
@@ -505,8 +199,29 @@ document.addEventListener("click", (e) => {
 $("section-search").addEventListener("input", (e) => { SIDE.query = e.target.value; renderSidebar(); });
 $("section-search").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.target.value = ""; SIDE.query = ""; renderSidebar(); } });
 
+// the sessions lane loads only once its fold is open (closed until you open it)
+let laneSeq = 0;
+async function loadLane() {
+  if (recalled("moonstem.fold.sessions") !== "open") return;
+  const seq = ++laneSeq, universe = state.universe;
+  let list = [];
+  try { list = await api.sessions(universe); } catch (err) { /* busy: next refresh */ }
+  if (seq !== laneSeq || universe !== state.universe) return;
+  state.lane = list;
+  renderLane();
+}
+function renderLane() {
+  const list = state.lane || [];
+  $("sessions-count").textContent = list.length || "";
+  $("sessions").innerHTML = list.length ? list.map((s) => `<li><button class="session-row" data-session="${esc(s.sid)}" aria-pressed="${!!state.session && state.session.sid === s.sid}">
+      <span class="name">${esc(s.title)}</span><span class="count">${fmt(s.notes)}</span>
+      <span class="sub">${esc(s.project ? s.project + " · " : "")}${esc(ago(s.ended))}</span></button></li>`).join("")
+    : `<li class="muted-note">${state.lane ? "No sessions touched this world yet." : "Loading…"}</li>`;
+}
+
 function renderSidebar() {
   applyFolds();
+  if (state.lane === null) loadLane(); else renderLane();
   const g = state.graph;
   const sec = $("sections");
   if (!g.clusters.length) {
@@ -524,7 +239,7 @@ function renderSidebar() {
     const tops = g.clusters.filter((c) => !c.parent).sort((a, b) => b.size - a.size).filter(matches);
     const shown = q || SIDE.all ? tops : tops.slice(0, SIDE_TOP);
     const row = (c, child) => `<li><button class="section-row${child ? " child" : ""}" data-cluster="${esc(c.id)}" aria-pressed="${state.focusCluster === c.id}">
-        <span class="name">${esc(c.name)}</span><span class="count">${fmt(c.size)}</span></button></li>`;
+        <span class="name"><i class="sec-dot" style="background:${clusterColor(c.id)}"></i>${esc(c.name)}</span><span class="count">${fmt(c.size)}</span></button></li>`;
     const more = !q && tops.length > SIDE_TOP
       ? `<button type="button" class="text-button show-all" data-show-all>${SIDE.all ? "Show fewer" : `Show all ${fmt(tops.length)}`}</button>` : "";
     sec.innerHTML = (shown.length ? `<ul class="section-list">${shown.map((c) => row(c) + kids(c.id).map((k) => row(k, true)).join("")).join("")}</ul>`
@@ -546,7 +261,7 @@ function renderSidebar() {
   $("spaces").innerHTML = keys.length ? keys.map((k) => {
     const active = state.filter && state.filter.value === k;
     return `<li><button class="space-row" data-filter="${esc(k)}" aria-pressed="${active}">
-      <span class="name"><i class="star-dot" style="--c:${STAR[k] || STAR.unsorted}"></i>${esc(k.charAt(0).toUpperCase() + k.slice(1))}</span><span class="count">${counts[k] ? fmt(counts[k]) : "—"}</span></button></li>`;
+      <span class="name">${esc(k.charAt(0).toUpperCase() + k.slice(1))}</span><span class="count">${counts[k] ? fmt(counts[k]) : "—"}</span></button></li>`;
   }).join("") : `<li class="muted-note">No notes in this world yet.</li>`;
 }
 
@@ -576,6 +291,7 @@ function renderPanel() {
   if (state.recall && state.recall.query) return renderRecall();
   if (state.selected && state.selected.type === "cluster") return renderCluster(state.selected.id);
   if (state.selected) return renderNote(state.selected.id);
+  if (state.session) return renderSession();
   renderOverview();
 }
 
@@ -592,7 +308,7 @@ function applyPanelHidden() {
   b.setAttribute("aria-pressed", String(hidden));
   b.setAttribute("aria-label", hidden ? "Show the side panel" : "Hide the side panel");
   b.title = b.getAttribute("aria-label");
-  cy.resize();
+  G.resize();
 }
 $("panel-toggle").addEventListener("click", () => {
   remember("moonstem.panel", recalled("moonstem.panel") === "hidden" ? "shown" : "hidden");
@@ -638,7 +354,70 @@ async function renderNote(id) {
         <span class="row-title">${esc(c.name)}${c.primary ? "" : ""}</span>
         <span class="bar"><i style="width:${Math.round(c.strength * 100)}%"></i></span>
         <span class="pct">${Math.round(c.strength * 100)}%</span></div>`).join("")}</div>` : ""}
-    <div><h3>History</h3><p class="muted-note">Saved ${when(n.created)}${n.version > 1 ? `, edited ${n.version - 1} time${n.version > 2 ? "s" : ""}` : ""}${n.source ? ` · from ${esc(n.source)}` : ""} · recalled ${fmt(n.hits)} time${n.hits === 1 ? "" : "s"}</p></div>`);
+    <details class="fold-box" data-fold-box="timeline"${foldOpen("timeline")}><summary><h3>Edit timeline</h3></summary>
+      ${timeline(n)}
+      <p class="muted-note">Saved ${when(n.created)}${n.version > 1 ? `, edited ${n.version - 1} time${n.version > 2 ? "s" : ""}` : ""}${n.source ? ` · from ${esc(n.source)}` : ""} · recalled ${fmt(n.hits)} time${n.hits === 1 ? "" : "s"}</p></details>`);
+}
+
+// One timeline from two lists: sessions (what happened, and in which work session) and plain
+// history entries (create / update ...), merged and sorted newest first.
+function kindWords(k) {
+  const bits = [];
+  if (k.created) bits.push("created");
+  if (k.edited) bits.push(k.edited > 1 ? `edited ${fmt(k.edited)}x` : "edited");
+  if (k.opened) bits.push(k.opened > 1 ? `opened ${fmt(k.opened)}x` : "opened");
+  if (k.recalled) bits.push(k.recalled > 1 ? `recalled ${fmt(k.recalled)}x` : "recalled");
+  return bits;
+}
+function timeline(n) {
+  const items = [
+    ...(n.sessions || []).map((s) => ({ at: s.last, s })),
+    ...(n.history || []).map((h) => ({ at: h.at, h })),
+  ].sort((a, b) => b.at - a.at);
+  if (!items.length) return `<p class="muted-note">No history yet.</p>`;
+  return `<ol class="timeline">${items.map((it) => it.s
+    ? `<li class="tl-session"><button class="tl-button" data-session="${esc(it.s.sid)}"><i class="tl-dot"></i>
+        <span class="tl-title">${esc(it.s.title)}</span>
+        <span class="tl-chips">${kindWords(it.s.kinds).map((b) => `<span class="chip">${esc(b)}</span>`).join("")}</span>
+        <span class="tl-sub">${esc(it.s.project ? it.s.project + " · " : "")}${esc(ago(it.at))}${it.s.inferred ? " · guessed" : ""}</span></button></li>`
+    : `<li class="tl-op"><i class="tl-dot small"></i><span class="tl-title">${esc(it.h.op.replace(/_/g, " "))}</span><span class="tl-sub">${esc(ago(it.at))}</span></li>`).join("")}</ol>`;
+}
+
+async function openSession(sid) {
+  const d = await api.session(sid, state.universe);
+  if (!d || d.error) {
+    state.session = null;
+    applyHighlights();
+    renderLane();
+    show(`<div><h2>Session not found</h2></div><p class="summary">That session is gone, or never touched this world.</p>`);
+    return;
+  }
+  if (state.recall) { state.recall = null; $("ask-input").value = ""; $("ask-clear").hidden = true; }
+  state.selected = null;
+  state.session = d;
+  applyHighlights();
+  renderLane();
+  renderSession();
+  G.fit(state.session.notes.map((x) => x.id), true, { pad: 90 });
+}
+function clearSession() {
+  state.session = null;
+  applyHighlights();
+  renderLane();
+  renderPanel();
+}
+function renderSession() {
+  const d = state.session;
+  const start = d.started ? new Date(d.started * 1000).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
+  show(`
+    <div class="recall-head"><h2>${esc(d.title)}</h2><button type="button" class="text-button" data-clear-session>Clear</button></div>
+    <p class="meta">${esc(d.project || "no project")}<span class="sep">·</span>${esc(start)}<span class="sep">·</span>${fmt(d.notes.length)} note${d.notes.length === 1 ? "" : "s"}${d.inferred ? '<span class="sep">·</span>guessed afterwards' : ""}</p>
+    ${d.summary ? `<p class="body-text">${esc(d.summary)}</p>` : `<p class="muted-note">No summary was written for this session.</p>`}
+    <div><h3>Notes it touched</h3>${d.notes.length ? `<ul class="rows">${d.notes.map((x) => `<li><button class="row-button" data-note="${esc(x.id)}">
+        <span class="row-title">${esc(x.title)}</span><span class="row-sub">${esc(kindWords(x.kinds).join(" · "))}</span></button></li>`).join("")}</ul>`
+      : `<p class="muted-note">Nothing in ${esc(universeLabel(state.universe))}.</p>`}</div>
+    ${d.related.length ? `<div><h3>Related sessions</h3><ul class="rows">${d.related.map((r) => `<li><button class="row-button" data-session="${esc(r.sid)}">
+        <span class="row-title">${esc(r.title)}</span><span class="row-sub">${esc(r.project ? r.project + " · " : "")}${esc(ago(r.ended))}${r.shared ? ` · ${fmt(r.shared)} shared` : ""}</span></button></li>`).join("")}</ul></div>` : ""}`);
 }
 
 function renderCluster(cid) {
@@ -689,14 +468,12 @@ async function runRecall(q) {
   if (!q) { state.recall = null; applyHighlights(); renderPanel(); return; }
   const r = await api.recall(q, state.universe);
   if (seq !== recallSeq) return;                    // a newer question is already on its way
+  closeHome();
   state.recall = r;
+  if (state.session) { state.session = null; renderLane(); }
   applyHighlights();
   renderRecall();
-  const lit = cy.nodes(".lit");
-  if (lit.length) {
-    if (REDUCED) { cy.fit(lit.union(lit.neighborhood()), 90); updateLabels(); }
-    else cy.animate({ fit: { eles: lit.union(lit.neighborhood()), padding: 90 }, duration: 420, easing: "ease-out-cubic", complete: updateLabels });
-  }
+  G.fit(r.hits.map((h) => h.id), true, { pad: 90, neighbors: true });
 }
 $("ask-input").addEventListener("input", (e) => {
   const q = e.target.value.trim();
@@ -708,97 +485,7 @@ $("ask").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(re
 $("ask-clear").addEventListener("click", () => { $("ask-input").value = ""; $("ask-clear").hidden = true; runRecall(""); fitAll(); $("ask-input").focus(); });
 
 // ------------------------------------------------------------------------------- interactions
-cy.on("tap", "node.note", (e) => select({ type: "note", id: e.target.id() }));
-cy.on("tap", (e) => { if (e.target === cy) select(null); });
-cy.on("mouseover", "node.note", (e) => { e.target.addClass("hover"); $("cy").style.cursor = "pointer"; });
-cy.on("mouseout", "node.note", (e) => { e.target.removeClass("hover"); $("cy").style.cursor = ""; });
-// Momentum. Zooming adds speed instead of jumping, and the speed fades out by friction, so a hard
-// pinch or a fast Ctrl+scroll keeps gliding a little after you let go. A drag that ends while the map is
-// still moving flings it the same way. One animation loop runs only while something is moving.
-const MOTION = (() => {
-  const ZOOM_PER_DELTA = 0.00003;      // log-zoom speed (per ms) added by each wheel unit; one notch = about the old step
-  const FRICTION = 0.9;                // speed kept per 60 fps frame
-  let zv = 0, at = { x: 0, y: 0 }, pv = { x: 0, y: 0 }, raf = null, last = 0;
-  let dragging = false, samples = [];
-  function step(now) {
-    const dt = Math.min(48, now - last || 16.7);
-    last = now;
-    const keep = Math.pow(FRICTION, dt / 16.7);
-    if (zv) {
-      const z0 = cy.zoom();
-      const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), z0 * Math.exp(zv * dt)));
-      cy.zoom({ level, renderedPosition: at });
-      zv = level === z0 || Math.abs(zv) < 0.00002 ? 0 : zv * keep;   // stop at a zoom limit or when it has faded
-    }
-    if (pv.x || pv.y) {
-      cy.panBy({ x: pv.x * dt, y: pv.y * dt });
-      pv = { x: pv.x * keep, y: pv.y * keep };
-      if (Math.hypot(pv.x, pv.y) < 0.02) pv = { x: 0, y: 0 };
-    }
-    raf = zv || pv.x || pv.y ? requestAnimationFrame(step) : null;
-  }
-  const run = () => { if (!raf) { last = performance.now(); raf = requestAnimationFrame(step); } };
-  function zoomBy(delta, point) {
-    at = point;
-    zv = Math.max(-0.02, Math.min(0.02, zv + delta * ZOOM_PER_DELTA));
-    run();
-  }
-  // Pinch: zoom exactly with the fingers (no added lag), track how fast they move, and when they
-  // lift (no event for 70 ms) hand that speed to the glide.
-  let pinchV = 0, pinchAt = 0, pinchEnd = null;
-  function pinch(delta, point) {
-    const now = performance.now();
-    zv = 0;
-    const step = delta * 0.005;                               // log-zoom for this event (the old pinch speed)
-    const z0 = cy.zoom();
-    cy.zoom({ level: Math.min(cy.maxZoom(), Math.max(cy.minZoom(), z0 * Math.exp(step))), renderedPosition: point });
-    const dt = Math.max(4, Math.min(60, now - pinchAt || 16));
-    pinchV = now - pinchAt > 120 ? step / dt : pinchV * 0.6 + (step / dt) * 0.4;   // smoothed finger speed
-    pinchAt = now;
-    at = point;
-    clearTimeout(pinchEnd);
-    pinchEnd = setTimeout(() => {
-      if (Math.abs(pinchV) > 0.0004) { zv = Math.max(-0.01, Math.min(0.01, pinchV)); run(); }
-      pinchV = 0;
-    }, 70);
-  }
-  function stop() { zv = 0; pv = { x: 0, y: 0 }; clearTimeout(pinchEnd); pinchV = 0; }
-  $("cy").addEventListener("pointerdown", () => { stop(); dragging = true; samples = []; });
-  cy.on("pan", () => { if (dragging) { const p = cy.pan(); samples.push({ t: performance.now(), x: p.x, y: p.y }); if (samples.length > 8) samples.shift(); } });
-  window.addEventListener("pointerup", () => {
-    if (!dragging) return;
-    dragging = false;
-    const now = performance.now(), recent = samples.filter((s) => now - s.t < 100);
-    if (REDUCED || recent.length < 2 || now - recent[recent.length - 1].t > 50) return;   // it had already stopped
-    const a = recent[0], b = recent[recent.length - 1], dt = Math.max(8, b.t - a.t);
-    const v = { x: (b.x - a.x) / dt, y: (b.y - a.y) / dt };
-    if (Math.hypot(v.x, v.y) < 0.3) return;                                         // a slow drag just stops
-    pv = v;
-    run();
-  });
-  return { zoomBy, pinch, stop };
-})();
-
-// Move it like a page: the wheel / two-finger scroll pans, Shift+wheel pans sideways,
-// Ctrl+wheel (and a trackpad pinch, which arrives as Ctrl+wheel) zooms around the pointer.
-$("cy").addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? $("cy").clientHeight : 1;
-  if (e.ctrlKey || e.metaKey) {
-    const rect = $("cy").getBoundingClientRect();
-    const at = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-    if (REDUCED) {
-      const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), cy.zoom() * Math.exp(-e.deltaY * unit * 0.005)));
-      cy.zoom({ level, renderedPosition: at });
-    } else if (Math.abs(e.deltaY * unit) < 40 || !Number.isInteger(e.deltaY)) MOTION.pinch(-e.deltaY * unit, at);   // trackpad pinch: small, fractional steps
-    else MOTION.zoomBy(-e.deltaY * unit, at);                                                                         // mouse wheel notch
-  } else {
-    MOTION.stop();
-    const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * unit;
-    const dy = (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * unit;
-    cy.panBy({ x: -dx, y: -dy });
-  }
-}, { passive: false });
+// Clicks, drag, wheel and double-click on the map are handled inside galaxy.js (callbacks above).
 
 function select(sel) {
   state.selected = sel;
@@ -812,21 +499,19 @@ function select(sel) {
 }
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-clear-session]")) { clearSession(); return; }
+  const sessBtn = e.target.closest("[data-session]");
+  if (sessBtn) { openSession(sessBtn.dataset.session); return; }
   const noteBtn = e.target.closest("[data-note]");
   if (noteBtn) {
     const id = noteBtn.dataset.note;
     select({ type: "note", id });
-    const n = cy.getElementById(id);
-    if (n.length && !REDUCED) cy.animate({ center: { eles: n }, duration: 320, easing: "ease-out-cubic" });
+    G.centerOn(id, true);
     return;
   }
   const clusterBtn = e.target.closest("[data-cluster]");
   if (clusterBtn) {
-    const cid = clusterBtn.dataset.cluster;
-    state.focusCluster = state.focusCluster === cid ? null : cid;
-    renderSidebar();
-    select(state.focusCluster ? { type: "cluster", id: cid } : null);
-    fitAll();
+    toggleCluster(clusterBtn.dataset.cluster);
     return;
   }
   const filterBtn = e.target.closest("[data-filter]");
@@ -845,13 +530,14 @@ document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = form.elements.name.value.trim();
   if (!name) return;
-  await api.rename_cluster(form.dataset.rename, name);
+  const r = await api.rename_cluster(form.dataset.rename, name).catch(() => ({ error: "Couldn't save the name" }));
+  if (r && r.error) actionMessage(r.error);               // e.g. sections were re-sorted meanwhile
   await loadGraph(true);
   renderPanel();
 });
 
-$("zoom-in").addEventListener("click", () => cy.animate({ zoom: { level: cy.zoom() * 1.6, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } }, duration: REDUCED ? 0 : 180 }));
-$("zoom-out").addEventListener("click", () => cy.animate({ zoom: { level: cy.zoom() / 1.6, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } }, duration: REDUCED ? 0 : 180 }));
+$("zoom-in").addEventListener("click", () => G.zoomBy(1.6));
+$("zoom-out").addEventListener("click", () => G.zoomBy(1 / 1.6));
 $("zoom-fit").addEventListener("click", () => fitAll());
 
 // universe switcher
@@ -911,23 +597,237 @@ $("switcher-menu").addEventListener("click", (e) => {
 });
 document.addEventListener("click", (e) => { if (!e.target.closest(".switcher")) closeMenu(); });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { closeMenu(); if (state.selected) select(null); }
-  // "/" jumps to search, but never while typing somewhere (a form): there it's just a slash
   const t = e.target;
   const typing = t && (t.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"));
+  if (e.key === "Escape" && HOME.open) { closeMenu(); closeHome(true); return; }
+  if (e.key === "Escape") { closeMenu(); if (state.selected) select(null); else if (state.session) clearSession(); }
+  if ((e.key === "h" || e.key === "H") && !typing && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) { toggleHome(); return; }
+  // "/" jumps to search, but never while typing somewhere (a form): there it's just a slash
   if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && $("ask-input").offsetParent) { e.preventDefault(); $("ask-input").focus(); }
 });
 
+// ------------------------------------------------------------------------------- Home dashboard (13c)
+// An overlay over the map: four weekly stat cards with sparklines, the most connected notes, recent
+// sessions and notes per section. The numbers come from api.dashboard() (worked out on open, never stored);
+// "most connected" and the sections come from the graph that is already loaded.
+const HOME = { open: false, data: null, seq: 0 };
+const HOME_TOP = 8, HOME_SECTIONS = 10;
+
+function toggleHome() { if (HOME.open) closeHome(true); else openHome(); }
+function openHome() {
+  if (HOME.open) return;
+  HOME.open = true;
+  closeMenu();
+  $("home").hidden = false;
+  $("home-btn").setAttribute("aria-pressed", "true");
+  renderHome();
+  loadHome();
+}
+function closeHome(refocus) {
+  if (!HOME.open) return;
+  HOME.open = false;
+  $("home").hidden = true;
+  $("home-btn").setAttribute("aria-pressed", "false");
+  if (refocus) $("home-btn").focus({ preventScroll: true });
+}
+async function loadHome() {
+  const seq = ++HOME.seq, universe = state.universe;
+  let d = null;
+  try { d = await api.dashboard(universe); } catch (err) { /* busy for a moment */ }
+  if (seq !== HOME.seq || universe !== state.universe || !HOME.open) return;
+  if (d && d.universe === universe) HOME.data = d;
+  else {
+    if (!HOME.data || HOME.data.universe !== universe) HOME.data = null;   // never show another world's numbers
+    setTimeout(() => { if (HOME.open && seq === HOME.seq) loadHome(); }, 2000);   // try again shortly
+  }
+  renderHome();
+}
+
+// A sparkline: a tiny line chart with no axes, just the shape of the last weeks. The SVG is stretched to the
+// card's width (preserveAspectRatio="none"); vector-effect keeps the line 1.5px thick however it's stretched.
+function spark(series, label) {
+  const n = series.length, max = Math.max(1, ...series);
+  const pts = series.map((v, i) => `${((i / Math.max(1, n - 1)) * 100).toFixed(1)},${(22 - (v / max) * 20).toFixed(1)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" role="img" aria-label="${esc(label)}, oldest week first: ${series.join(", ")}">
+    <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function homeCard(label, value, sub, series) {
+  return `<div class="home-card"><div class="home-label">${esc(label)}</div><div class="home-value">${fmt(value)}</div>
+    <div class="home-sub">${sub}</div>${spark(series, label)}</div>`;
+}
+function weekSub(series) {
+  return `${fmt(series[series.length - 2] || 0)} the week before`;
+}
+
+function renderHome() {
+  if (!HOME.open) return;
+  const g = state.graph, d = HOME.data;
+  const zeros = Array(8).fill(0);
+  const s = (k) => (d ? d[k].series : zeros);
+  const now = (k) => s(k)[s(k).length - 1] || 0;
+  const cards = d ? [
+    homeCard("Notes", d.notes.total, `+${fmt(now("notes"))} this week`, s("notes")),
+    homeCard("Sessions this week", now("sessions"), weekSub(s("sessions")), s("sessions")),
+    homeCard("Edits this week", now("edits"), weekSub(s("edits")), s("edits")),
+    homeCard("Recalls this week", now("recalls"), weekSub(s("recalls")), s("recalls")),
+  ].join("") : `<div class="home-card loading"><div class="home-label">Loading…</div></div>`;
+
+  const connected = g.notes.filter((n) => !n.stub && n.degree > 0).sort((a, b) => b.degree - a.degree || b.importance - a.importance).slice(0, HOME_TOP);
+  const sub = (n) => (n.space ? n.space.charAt(0).toUpperCase() + n.space.slice(1) : n.kind);
+  const connectedHtml = connected.length ? `<ul class="rows">${connected.map((n) => `<li><button class="row-button" data-note="${esc(n.id)}">
+      <span class="row-title">${esc(n.title)}</span><span class="row-sub">${esc(sub(n))}</span>
+      <span class="row-value">${fmt(n.degree)} link${n.degree === 1 ? "" : "s"}</span></button></li>`).join("")}</ul>`
+    : `<p class="muted-note">No links yet.</p>`;
+
+  const recent = d ? d.recent : [];
+  const recentHtml = !d ? `<p class="muted-note">Loading…</p>` : recent.length ? `<ul class="rows">${recent.map((x) => `<li><button class="row-button" data-session="${esc(x.sid)}">
+      <span class="row-title">${esc(x.title)}</span><span class="row-sub">${esc(x.project ? x.project + " · " : "")}${esc(ago(x.ended))}</span>
+      <span class="row-value">${fmt(x.notes)} note${x.notes === 1 ? "" : "s"}</span></button></li>`).join("")}</ul>`
+    : `<p class="muted-note">No sessions touched ${esc(universeLabel(state.universe))} yet.</p>`;
+
+  const tops = g.clusters.filter((c) => !c.parent).sort((a, b) => b.size - a.size);
+  const biggest = Math.max(1, ...tops.map((c) => c.size));
+  const sectionsHtml = tops.length ? `<ul class="bars">${tops.slice(0, HOME_SECTIONS).map((c) => `<li><button class="bar-row" data-cluster="${esc(c.id)}">
+      <span class="name"><i class="sec-dot" style="background:${clusterColor(c.id)}"></i>${esc(c.name)}</span>
+      <span class="bar"><i style="width:${Math.max(2, (c.size / biggest) * 100).toFixed(1)}%;background:${clusterColor(c.id)}"></i></span>
+      <span class="count">${fmt(c.size)}</span></button></li>`).join("")}</ul>
+      ${tops.length > HOME_SECTIONS ? `<p class="muted-note">and ${fmt(tops.length - HOME_SECTIONS)} smaller section${tops.length - HOME_SECTIONS === 1 ? "" : "s"}</p>` : ""}`
+    : `<p class="muted-note">Sections form on their own once a universe has ${fmt(g.stats.min_notes_for_clusters || 30)} notes.</p>`;
+
+  $("home").innerHTML = `<div class="home-inner">
+    <div class="home-head"><div><h2>Home</h2><p class="meta">${esc(universeLabel(state.universe))}<span class="sep">·</span>last 8 weeks</p></div>
+      <button type="button" class="text-button" data-home-close>Back to map</button></div>
+    <div class="home-cards">${cards}</div>
+    <div class="home-grid">
+      <section class="home-box"><h3>Most connected</h3>${connectedHtml}</section>
+      <section class="home-box"><h3>Recent sessions</h3>${recentHtml}</section>
+      <section class="home-box wide"><h3>Notes per section</h3>${sectionsHtml}</section>
+    </div></div>`;
+}
+
+$("home-btn").addEventListener("click", toggleHome);
+
+// ------------------------------------------------------------------------------- view panel (13d): morph into a form
+function setView(shape) {
+  G.setShape(shape || null);
+  document.querySelectorAll(".view-opt").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.shape || "") === (shape || ""))));
+  const slider = $("form-slider");
+  slider.disabled = !shape; slider.value = shape ? 100 : 0;
+  $("view-hint").hidden = !shape;
+  $("view-hint").textContent = { wave: "Notes by day. Click a dot for its day", calendar: "Notes by day. Click a tower for its day",
+    burst: "Click a note to burst from it. Drag to turn" }[shape] || "Drag to turn it";
+  $("legend").hidden = !!shape;                         // it describes the galaxy (placeholders, bridges), not the forms
+}
+document.querySelectorAll(".view-opt").forEach((b) => b.addEventListener("click", () => setView(b.dataset.shape)));
+$("form-slider").addEventListener("input", (e) => G.setForm(e.target.value / 100));
+// Recalls and session events don't change the map, so the live refresh doesn't notice them: while Home is
+// open, refresh its numbers every minute as well.
+if (!SNAP) setInterval(() => { if (HOME.open) loadHome(); }, 60000);
+// Picking something on Home (or in the sidebar while Home is open) goes back to the map to show it.
+// Capture phase: runs before the page's own click handlers, which then select / light up as usual.
+document.addEventListener("click", (e) => {
+  if (!HOME.open) return;
+  if (e.target.closest("[data-home-close]")) { closeHome(true); return; }
+  if (e.target.closest("[data-note], [data-session], [data-cluster], [data-filter]")) closeHome();
+}, true);
+
 // ------------------------------------------------------------------------------- live refresh
+let POLLING = false;                                       // one refresh at a time: never stack slow loads
 async function poll() {
+  if (POLLING) return;
+  POLLING = true;
   try {
     const stamp = await api.stamp(state.universe);
     if (state.graph && stamp !== state.graph.stamp) {
       state.overview = await api.overview();
       await loadGraph(true);
+      loadLane();
+      if (HOME.open) loadHome();
       if (!state.recall) renderPanel();
     }
   } catch (err) { /* the memory is busy for a moment: try again next tick */ }
+  finally { POLLING = false; }
+}
+
+// ------------------------------------------------------------------------------- sync + update buttons
+// Hidden in a snapshot (no backend). Sync status is local-only and refreshed every minute; the
+// update check goes to GitHub, so it runs once in the background and then every 6 hours.
+const ACT = { sync: null, msgTimer: 0, restart: false, syncing: false, updating: false };
+function actionMessage(text, sticky) {
+  const el = $("action-msg");
+  clearTimeout(ACT.msgTimer);
+  if (ACT.restart && !sticky) return;                       // "Restart Studio" stays until it is done
+  el.className = "action-msg" + (sticky ? " sticky" : "");
+  el.innerHTML = esc(text);
+  if (!sticky && text) ACT.msgTimer = setTimeout(() => { el.classList.add("fade"); ACT.msgTimer = setTimeout(() => { el.innerHTML = ""; }, 450); }, 5000);
+}
+function renderSync() {
+  const info = ACT.sync, btn = $("sync-btn");
+  const on = !!(info && info.configured);
+  btn.hidden = !on;
+  $("sync-ago").hidden = !on;
+  $("actions").hidden = !on && $("update-btn").hidden && !ACT.restart;
+  if (!on) return;
+  btn.classList.toggle("spinning", ACT.syncing);
+  btn.disabled = ACT.syncing;
+  $("sync-ago").innerHTML = esc(ACT.syncing ? "Syncing…" : info.last_sync ? `synced ${ago(info.last_sync)}` : "not synced yet");
+}
+async function refreshSync() {
+  try { ACT.sync = await api.sync_info(); } catch (err) { ACT.sync = null; }
+  renderSync();
+}
+async function syncNow() {
+  if (ACT.syncing) return;
+  ACT.syncing = true;
+  renderSync();
+  let r;
+  try { r = await api.sync_now(); } catch (err) { r = { ok: false, message: "Sync failed" }; }
+  ACT.syncing = false;
+  actionMessage(r.message || (r.ok ? "Synced" : "Sync failed"));
+  await refreshSync();
+  if (r.ok) poll();                                        // show what the sync brought in right away
+}
+function renderUpdate(info) {
+  const btn = $("update-btn");
+  btn.hidden = !(info && info.available === true) || ACT.restart;
+  if (ACT.restart) actionMessage("Restart Studio to finish", true);
+  renderSync();
+}
+async function checkUpdate() {
+  try { renderUpdate(await api.update_info(true)); } catch (err) { /* offline: try again later */ }
+}
+async function updateNow() {
+  if (ACT.updating) return;
+  ACT.updating = true;
+  const btn = $("update-btn");
+  btn.disabled = true;
+  let r;
+  try { r = await api.update_now(); } catch (err) { r = { ok: false, message: "Update failed" }; }
+  ACT.updating = false;
+  btn.disabled = false;
+  if (r.restart_needed) {
+    ACT.restart = true;
+    renderUpdate({ available: false });
+  } else {
+    actionMessage(r.message || "Update failed");
+    if (r.ok) btn.hidden = true;
+  }
+}
+function startActions() {
+  if (SNAP) return;                                         // a snapshot has no backend: leave the buttons hidden
+  $("sync-btn").addEventListener("click", syncNow);
+  $("update-btn").addEventListener("click", updateNow);
+  refreshSync();
+  setInterval(refreshSync, 60000);
+  setTimeout(checkUpdate, 1500);                            // in the background: never blocks the first draw
+  setInterval(checkUpdate, 6 * 3600 * 1000);
+  // ...and when you come back to the window (at most every 10 minutes), so a new version shows up soon
+  let lastFocusCheck = Date.now();
+  window.addEventListener("focus", () => {
+    if (Date.now() - lastFocusCheck < 10 * 60 * 1000) return;
+    lastFocusCheck = Date.now();
+    checkUpdate();
+  });
 }
 
 // ------------------------------------------------------------------------------- small helpers
@@ -936,11 +836,8 @@ const remember = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 
 const recalled = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 
 // ------------------------------------------------------------------------------- deep space behind the map
-// A plain <canvas> behind the whole window (the glass panels blur it): three layers of stars at
-// different depths (parallax when you pan), gentle twinkle and drift, faint violet nebulae and a
-// little gold dust. Kept cheap on purpose:
-//   - the nebulae are painted once into a small offscreen canvas and re-painted only every ~2 s,
-//     then stretched over the window (one drawImage instead of three full-window gradients a frame);
+// A plain <canvas> behind the whole window: pure black, three layers of white and grey stars at
+// different depths (parallax when you pan), gentle twinkle and drift. Kept cheap on purpose:
 //   - small stars are squares (fillRect), only the few near ones are round, and the colour is only
 //     changed when it differs from the last star's;
 //   - about 24 frames a second, paused when the window is hidden or not focused, and still if the
@@ -953,13 +850,7 @@ const SPACE = (() => {
     { count: 150, depth: 0.08, size: [0.8, 1.4], alpha: [0.28, 0.7], drift: 0.007, round: false },
     { count: 40, depth: 0.16, size: [1.0, 1.9], alpha: [0.5, 0.95], drift: 0.012, round: true },
   ];
-  const TINTS = ["255,255,255", "236,239,255", "214,222,255", "255,240,214", "226,231,246"];
-  const NEBULAE = [                                      // slow, faint clouds of colour
-    { x: 0.2, y: 0.25, r: 0.6, rgb: "110,125,230", a: 0.09, period: 140 },    // faint periwinkle
-    { x: 0.8, y: 0.6, r: 0.62, rgb: "90,100,150", a: 0.08, period: 170 },     // cool grey-blue
-    { x: 0.5, y: 0.98, r: 0.5, rgb: "60,75,130", a: 0.08, period: 200 },
-    { x: 0.62, y: 0.32, r: 0.22, rgb: "255,210,130", a: 0.03, period: 230 },   // gold dust
-  ];
+  const TINTS = ["255,255,255", "235,235,235", "215,215,215", "190,190,190"];
   const TILE = 1600;                                     // stars live in a repeating tile, so panning never runs out
   const FRAME_MS = 41;                                   // ~24 fps: plenty for a slow sky
   const rand = (a, b) => a + Math.random() * (b - a);
@@ -967,48 +858,27 @@ const SPACE = (() => {
     x: Math.random() * TILE, y: Math.random() * TILE, r: rand(...L.size), a: rand(...L.alpha),
     tint: TINTS[(Math.random() * TINTS.length) | 0], speed: rand(0.4, 1.4), phase: Math.random() * 6.28,
   })));
-  const fog = document.createElement("canvas");          // the nebulae, painted small and stretched
-  const fctx = fog.getContext("2d");
-  let fogAt = -1e9;
   let w = 0, h = 0, dpr = 1, raf = null, last = 0, focused = document.hasFocus();
-
-  function paintFog(t) {
-    const fw = Math.max(64, Math.round(w / 6)), fh = Math.max(64, Math.round(h / 6));
-    if (fog.width !== fw || fog.height !== fh) { fog.width = fw; fog.height = fh; }
-    fctx.clearRect(0, 0, fw, fh);
-    for (const n of NEBULAE) {
-      const k = (t / n.period) * 6.283;
-      const cx = (n.x + 0.04 * Math.sin(k)) * fw, cyy = (n.y + 0.03 * Math.cos(k)) * fh;
-      const g = fctx.createRadialGradient(cx, cyy, 0, cx, cyy, n.r * Math.max(fw, fh));
-      g.addColorStop(0, `rgba(${n.rgb},${n.a})`);
-      g.addColorStop(1, `rgba(${n.rgb},0)`);
-      fctx.fillStyle = g;
-      fctx.fillRect(0, 0, fw, fh);
-    }
-  }
 
   function resize() {
     dpr = Math.min(2, window.devicePixelRatio || 1);
     w = window.innerWidth; h = window.innerHeight;
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
-    fogAt = -1e9;
     draw(performance.now());
   }
 
   function draw(now) {
     const t = REDUCED ? 0 : now / 1000;
-    const pan = cy.pan(), z = cy.zoom();
+    const view = G.getView(), pan = view, z = view.zoom;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#08090e";
+    ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, w, h);
-    if (now - fogAt > 2000 || REDUCED) { paintFog(t); fogAt = now; }
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(fog, pan.x * 0.015, pan.y * 0.015, w, h);
     let style = "";
     LAYERS.forEach((L, i) => {
       const scale = 1 + (z - 1) * L.depth * 0.6;          // nearer layers grow a little more when you zoom
-      const ox = pan.x * L.depth + t * L.drift * 60, oy = pan.y * L.depth + t * L.drift * 18;
+      const turn = (view.yaw || 0) * 420, tip = ((view.tilt || 0) - 0.95) * 260;   // turning the galaxy swings the sky too
+      const ox = (pan.x + turn) * L.depth + t * L.drift * 60, oy = (pan.y + tip) * L.depth + t * L.drift * 18;
       for (const s of stars[i]) {
         const x = ((s.x * scale + ox) % TILE + TILE) % TILE, y = ((s.y * scale + oy) % TILE + TILE) % TILE;
         const tw = REDUCED ? 1 : 0.72 + 0.28 * Math.sin(t * s.speed + s.phase);
@@ -1036,7 +906,7 @@ const SPACE = (() => {
   document.addEventListener("visibilitychange", wake);
   window.addEventListener("focus", () => { focused = true; wake(); });
   window.addEventListener("blur", () => { focused = false; });
-  cy.on("pan zoom", () => { if (REDUCED || !focused) draw(performance.now()); });  // a still sky still follows the map
+  onGalaxyView = () => { if (REDUCED || !focused) draw(performance.now()); };  // a still sky still follows the map
   resize();
   return { wake, resize };
 })();
@@ -1056,14 +926,14 @@ async function start() {
     state.recall = SNAP.recall;
     applyHighlights();
     renderRecall();
-    const lit = cy.nodes(".lit");
-    setTimeout(() => { if (lit.length) { cy.fit(lit.union(lit.neighborhood()), 90); updateLabels(); } }, 50);
+    setTimeout(() => G.fit(SNAP.recall.hits.map((h) => h.id), false, { pad: 90, neighbors: true }), 50);
   } else if (SNAP && SNAP.select) {
     select({ type: "note", id: SNAP.select });
   } else {
     renderPanel();
   }
   if (!SNAP) setInterval(poll, 3000);
+  startActions();
 }
 
 if (SNAP) start();

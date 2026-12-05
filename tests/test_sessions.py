@@ -166,14 +166,14 @@ class ProjectNameTest(unittest.TestCase):
             repo = Path(tmp) / "Moonstem"
             (repo / ".git" / "worktrees" / "base").mkdir(parents=True)
             (repo / "src").mkdir()
-            wt = Path(tmp) / "otherapp" / "workspaces" / "Neural" / "base"
+            wt = Path(tmp) / "orca" / "workspaces" / "Neural" / "base"
             wt.mkdir(parents=True)
             (wt / ".git").write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'base'}\n")
             self.assertEqual(S.project_name(str(repo / "src")), "Moonstem")      # inside a repo
             self.assertEqual(S.project_name(str(wt)), "Moonstem")                # a worktree -> its repo
             loose = Path(tmp) / "x" / "workspaces" / "Neural" / "feature"
             loose.mkdir(parents=True)
-            self.assertEqual(S.project_name(str(loose)), "Neural")               # OtherApp layout, no git
+            self.assertEqual(S.project_name(str(loose)), "Neural")               # Orca layout, no git
         self.assertEqual(S.project_name(r"C:\Users\me\AppData\Local\Claude-Data\scratch-workspaces\a\b\scratch-1"), "scratch")
         self.assertEqual(S.project_name(str(Path.home())), "")
         self.assertEqual(S.project_name(""), "")

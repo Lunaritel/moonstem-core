@@ -53,7 +53,7 @@ SAME_PROJECT_WINDOW_H = 24.0      # with nothing shared, same project counts as 
 def project_name(cwd: str | None) -> str:
     """A short folder name for a working directory. Never the full path: paths are personal.
 
-    A git worktree resolves to its main repository's folder name, an OtherApp workspace
+    A git worktree resolves to its main repository's folder name, an Orca workspace
     (`.../workspaces/<Repo>/<worktree>`) to <Repo>, the Claude desktop app's scratch folders to
     "scratch", and the home folder itself to "".
     """
@@ -636,8 +636,13 @@ class TranscriptScan:
         out = dict(self.out)
         out["written"] = list(self.written)
         out["touched"] = self.touched
+        from .guard import find_secret
+        if out["title"] and out.get("title_custom") and find_secret(out["title"]):
+            out["title"], out["title_custom"] = "", False     # a title you typed is checked too (it is synced)
         if not out["title"] and self.last_prompt:
-            out["title"] = " ".join(self.last_prompt.split())[:80]
+            title = " ".join(self.last_prompt.split())[:80]
+            # titles go into backups, the sync file on GitHub and the Studio: never one holding a secret
+            out["title"] = "" if find_secret(" ".join(self.last_prompt.split())) else title
         return out
 
 

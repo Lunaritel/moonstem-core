@@ -1,0 +1,2 @@
+# the data files hold personal note titles (real) or are big (synthetic): never commit them
+data-*.js

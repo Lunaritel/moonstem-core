@@ -39,6 +39,12 @@ async function key() {
   return line.split(":").slice(1).join(":").trim()
 }
 
+// The service starts each hook reply with this secret. It is never sent to the port, so a reply
+// without it came from some other program holding the port: ignore it.
+async function proof() {
+  try { return (await fs.readFile(path.join(HOME, "daemon.proof"), "utf8")).trim() } catch { return "" }
+}
+
 function unwrap(raw) {
   if (!raw || !raw.trim()) return ""
   try {
@@ -53,13 +59,17 @@ function unwrap(raw) {
 async function recall(prompt) {
   const body = JSON.stringify({ prompt })
   try {
+    const mark = await proof()
+    const headers = { "X-Moonstem-Token": await key(), "Content-Type": "application/json" }
+    if (mark) headers["X-Moonstem-Proof"] = "1"
     const res = await fetch(`http://127.0.0.1:${PORT}/hook`, {
-      method: "POST",
-      headers: { "X-Moonstem-Token": await key(), "Content-Type": "application/json" },
-      body,
-      signal: AbortSignal.timeout(3000),
+      method: "POST", headers, body, signal: AbortSignal.timeout(3000),
     })
-    if (res.ok) return unwrap(await res.text())
+    if (res.ok) {
+      const text = await res.text()
+      if (!mark) return unwrap(text)
+      if (text.startsWith(mark)) return unwrap(text.slice(mark.length))
+    }
   } catch {}
   return await new Promise((resolve) => {
     const child = execFile(PYTHON, ["-m", "moonstem", "hook"], { timeout: 20000, windowsHide: true },

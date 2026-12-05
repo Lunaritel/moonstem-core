@@ -126,7 +126,7 @@ class BackupTest(unittest.TestCase):
             path = B.write(v, self.dir / "b.json")
         before = snapshot(self.src)
         data = json.loads(path.read_text(encoding="utf-8"))
-        data["nodes"][-1]["no_such_column"] = 1                      # passes the checks, fails while inserting
+        data["nodes"][-1]["title"] = None                            # passes the checks, fails while inserting (NOT NULL)
         bad = self.dir / "bad.json"
         bad.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaises(MoonstemError):

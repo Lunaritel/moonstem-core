@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Moonstem renderer spike</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05060a; overflow: hidden; font: 12px/1.4 Consolas, monospace; color: #cfd6e4; }
+  #stage { position: fixed; inset: 0; }                 /* the canvas or the Cytoscape div lives here */
+  #tip { position: fixed; pointer-events: none; display: none; padding: 3px 7px; border-radius: 4px;
+         background: rgba(20,24,34,.92); border: 1px solid #2a3142; white-space: nowrap; z-index: 3; }
+  #overlay { position: fixed; left: 8px; top: 8px; padding: 6px 9px; background: rgba(10,12,18,.8);
+             border: 1px solid #2a3142; border-radius: 4px; white-space: pre; z-index: 3; pointer-events: none; }
+</style>
+<div id="stage"></div>
+<div id="tip"></div>
+<div id="overlay">loading...</div>
+<script src="spike.js"></script>

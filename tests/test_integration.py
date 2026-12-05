@@ -167,32 +167,32 @@ class McpToolsTest(unittest.TestCase):
 
 
 class InstallerTest(unittest.TestCase):
-    OTHER = {"hooks": {
-        "SessionStart": [{"hooks": [{"type": "command", "command": "C:/otherapp/otherapp-agent-hook.exe claude", "timeout": 10}]}],
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "C:/otherapp/otherapp-agent-hook.exe claude", "timeout": 10}]}],
+    ORCA = {"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "C:/orca/orca-agent-hook.exe claude", "timeout": 10}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "C:/orca/orca-agent-hook.exe claude", "timeout": 10}]}],
     }, "theme": "dark"}
 
     def test_adds_without_touching_existing_hooks(self):
-        s = copy.deepcopy(self.OTHER)
+        s = copy.deepcopy(self.ORCA)
         self.assertTrue(add_hook(s, f'"py" {HOOK_MARK}'))
         ups = s["hooks"]["UserPromptSubmit"]
         self.assertEqual(len(ups), 2)
-        self.assertEqual(ups[0], self.OTHER["hooks"]["UserPromptSubmit"][0])   # OtherApp's hook untouched
-        self.assertEqual(s["hooks"]["SessionStart"], self.OTHER["hooks"]["SessionStart"])
+        self.assertEqual(ups[0], self.ORCA["hooks"]["UserPromptSubmit"][0])   # Orca's hook untouched
+        self.assertEqual(s["hooks"]["SessionStart"], self.ORCA["hooks"]["SessionStart"])
         self.assertEqual(s["theme"], "dark")
 
     def test_idempotent_and_updates_path(self):
-        s = copy.deepcopy(self.OTHER)
+        s = copy.deepcopy(self.ORCA)
         add_hook(s, f'"py" {HOOK_MARK}')
         self.assertFalse(add_hook(s, f'"py" {HOOK_MARK}'))            # second install: no change
         self.assertTrue(add_hook(s, f'"newpy" {HOOK_MARK}'))         # Python moved: updated in place
         self.assertEqual(len(s["hooks"]["UserPromptSubmit"]), 2)
 
     def test_uninstall_removes_only_ours(self):
-        s = copy.deepcopy(self.OTHER)
+        s = copy.deepcopy(self.ORCA)
         add_hook(s, f'"py" {HOOK_MARK}')
         self.assertTrue(remove_hook(s))
-        self.assertEqual(s, self.OTHER)
+        self.assertEqual(s, self.ORCA)
         self.assertFalse(remove_hook(s))
         self.assertFalse(remove_hook({}))                            # no hooks at all: fine
 

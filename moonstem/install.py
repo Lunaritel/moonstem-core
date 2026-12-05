@@ -2,7 +2,7 @@
 
 install:
   1. backs up ~/.claude/settings.json, then ADDS the auto-recall hook (UserPromptSubmit),
-     leaving every existing hook (e.g. OtherApp's) untouched
+     leaving every existing hook (e.g. Orca's) untouched
   2. registers the MCP server for all projects: claude mcp add moonstem -s user -- <python> -m moonstem mcp
   3. creates the memory database if it doesn't exist yet
 uninstall: removes exactly those two things. Your memory database is kept.
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,18 +34,77 @@ def curl_exe() -> str:
     return system.as_posix() if system.exists() else (shutil.which("curl") or "curl")
 
 
-def hook_command() -> str:
+def hook_command(create: bool = True, python: str | None = None) -> str:
     """Claude Code runs hooks with bash. Fast path: ask the background service with curl. If it isn't
     running (or doesn't answer), fall back to running the search in a fresh Python, which also starts
     the service so the next message takes the fast path. The message (JSON on stdin) is kept in $p
-    so the fallback still gets it after curl has read it."""
-    from .daemon import header_file, port
-    return (f"p=$(cat); printf '%s' \"$p\" | \"{curl_exe()}\" -sf -m 3 -X POST -H @\"{header_file().as_posix()}\" "
-            f"--data-binary @- http://127.0.0.1:{port()}/hook || printf '%s' \"$p\" | \"{python_exe()}\" {HOOK_MARK}")
+    so the fallback still gets it after curl has read it.
+
+    The reply is held in $r and printed only if it is complete (curl succeeded) and starts with the
+    service's proof, a secret written here and never sent to the port. So a half reply followed by the
+    fallback's can't print two answers, and a program squatting on the port can't inject text.
+
+    Fast on Windows, where Git Bash takes ~100 ms to start each program or extra process: on the fast path the
+    only program started is curl. The message is read with bash's own `read` (not `$(cat)`) and handed over with
+    `<<<` (not a `printf | ...` pipe, which costs one more process). `<<<` adds a newline at the end: harmless
+    in JSON."""
+    from .daemon import PROOF_HEADER, header_file, port, proof, proof_file
+    if create:
+        proof(create=True)
+    # The proof is read from its file on every message (bash's own `read`: free), not written into this command:
+    # so it isn't in settings.json, and the service can start a fresh one each time without changing the hook.
+    return (f"IFS= read -r -d '' p; read -r m 2>/dev/null <{_dq(proof_file().as_posix())}; m=${{m%$'\\r'}}; "
+            f"r=$({_dq(curl_exe())} -sf -m 3 -X POST -H @{_dq(header_file().as_posix())} "
+            f"-H '{PROOF_HEADER}: 1' --data-binary @- http://127.0.0.1:{port()}/hook <<<\"$p\") && [ -n \"$m\" ] && "
+            f"case \"$r\" in \"$m\"*) printf '%s' \"${{r#\"$m\"}}\" ;; *) false ;; esac "
+            f"|| {_dq(python or python_exe())} {HOOK_MARK} <<<\"$p\"")
+
+
+def _dq(path: str) -> str:
+    """A path inside double quotes for bash, with the characters bash would still act on there escaped
+    (`$`, a backtick, `"` and a backslash): Windows allows `$` and backticks in folder names."""
+    return '"' + re.sub(r'([\\$`"])', r"\\\1", path) + '"'
 
 
 def settings_path() -> Path:
     return Path.home() / ".claude" / "settings.json"
+
+
+def refresh_hooks(path: Path | None = None) -> bool:
+    """Bring Moonstem's recall hook up to date in Claude Code's settings, without a manual `install`.
+
+    The background service calls this when it starts (so also after every automatic update). It only
+    rewrites a recall hook that is already there AND was installed for this memory (it names this
+    memory's key file); it never adds one you removed, and never touches any other hook. The Python
+    path in the existing command is kept. Returns True if the settings file changed (a backup is made)."""
+    import re
+    from .daemon import header_file
+    path = path or settings_path()
+    try:
+        settings = _load(path)
+    except (OSError, ValueError):
+        return False                                     # unreadable settings: leave them to the user
+    if not isinstance(settings, dict) or not isinstance(settings.get("hooks"), dict):
+        return False
+    fold = str.casefold if os.name == "nt" else (lambda s: s)    # Windows paths ignore letter case
+    key = fold(header_file().as_posix())
+    changed = False
+    for group in settings["hooks"].get("UserPromptSubmit") or []:
+        for h in (group.get("hooks") or []) if isinstance(group, dict) else []:
+            cmd = h.get("command", "") if isinstance(h, dict) else ""
+            if not isinstance(cmd, str) or HOOK_MARK not in cmd or key not in fold(cmd):
+                continue
+            m = re.search(r'\| "([^"]+)" ' + re.escape(HOOK_MARK) + r'(?: <<<"\$p")?$', cmd)   # (before v0.1.9: piped in)
+            if not m:
+                continue          # edited by hand: don't guess (this process may be the windowless pythonw)
+            new = hook_command(create=True, python=m.group(1))
+            if new != cmd:
+                h["command"] = new
+                changed = True
+    if changed:
+        _backup(path)
+        _save(path, settings)
+    return changed
 
 
 # ------------------------------------------------------------------ settings.json (pure functions, tested)
@@ -112,7 +172,7 @@ def _backup(path: Path) -> Path | None:
 
 # ------------------------------------------------------------------ claude mcp
 def _claude(*args: str) -> subprocess.CompletedProcess:
-    exe = shutil.which("claude")
+    exe = shutil.which("claude", path=os.environ.get("PATH", os.defpath))   # given a path: no current-folder lookup
     if not exe:
         raise RuntimeError("the `claude` command wasn't found on PATH")
     return subprocess.run([exe, *args], capture_output=True, text=True, timeout=60)
@@ -131,14 +191,14 @@ def main(argv: list[str]) -> int:
         if not dry:
             from .daemon import token
             token(create=True)                      # the background service's secret key
-        added_recall = add_hook(settings, hook_command())
+        added_recall = add_hook(settings, hook_command(create=not dry))
         added_stop = add_hook(settings, stop_command(), "Stop", STOP_MARK)
         added_end = add_hook(settings, end_command(), "SessionEnd", END_MARK, timeout=5)
         if dry:
             if added_end:
                 say(f"would add SessionEnd hook: {end_command()}")
             if added_recall:
-                say(f"would add hook: {hook_command()}")
+                say(f"would add hook: {hook_command(create=False)}")
             if added_stop:
                 say(f"would add Stop hook: {stop_command()}")
         elif added_recall or added_stop or added_end:
@@ -201,10 +261,13 @@ def main(argv: list[str]) -> int:
                 say("✓ background service stopped")
             if header_file().exists():
                 header_file().unlink()              # without the key file nothing restarts it
-            from . import opencode
-            opencode.uninstall(say)
-            from . import desktop
-            desktop.uninstall(say)
+            # A broken OpenCode or desktop config must not stop the rest (hooks, MCP) from being removed.
+            for name in ("opencode", "desktop"):
+                try:
+                    __import__(f"moonstem.{name}", fromlist=["uninstall"]).uninstall(say)
+                except Exception as e:
+                    say(f"• couldn't clean the {'OpenCode' if name == 'opencode' else 'Claude desktop app'} "
+                        f"config ({e}); remove Moonstem from it by hand")
         removed_stop = remove_hook(settings, "Stop", STOP_MARK)
         removed_end = remove_hook(settings, "SessionEnd", END_MARK)
         removed_recall = remove_hook(settings)

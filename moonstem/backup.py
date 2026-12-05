@@ -72,6 +72,30 @@ def _int(v):
     return int(v)
 
 
+SCALAR = (str, int, float, type(None))           # what a stored value may be (bool is an int)
+
+
+def table_columns(conn, table: str) -> set[str]:
+    """The real columns of a table. Rows from a file are cut down to these, so a key in the file can never
+    become part of the SQL text (a key like "body = (SELECT ...), title" would otherwise be pasted into it)."""
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def safe_rows(rows, allowed: set[str], what: str) -> list[dict]:
+    """Rows from a backup or sync file, keeping only known columns, and refusing values that aren't text or
+    numbers. Raises ValueError (the caller words it) instead of dropping rows: a dropped row would look deleted."""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            raise ValueError(f"a '{what}' row isn't an object")
+        row = {k: v for k, v in r.items() if k in allowed}
+        for k, v in row.items():
+            if not isinstance(v, SCALAR):
+                raise ValueError(f"a '{what}' row has '{k}' that isn't text or a number")
+        out.append(row)
+    return out
+
+
 def clean_sessions(sessions, events) -> tuple[list[dict], list[list]]:
     """Keep only well-formed session rows and event arrays (anything else, from a damaged or hand-edited
     file, is skipped rather than allowed to crash a restore or a sync)."""
@@ -235,6 +259,10 @@ def restore(path: str | Path, target: str | Path | None = None, *, force: bool =
                 for table, rows in (("universes", data["universes"]), ("spaces", data["spaces"]),
                                     ("nodes", data["nodes"]), ("edges", data["edges"]),
                                     ("associations", data["associations"])):
+                    try:
+                        rows = safe_rows(rows, table_columns(conn, table), table)
+                    except ValueError as e:
+                        raise MoonstemError(f"{path} is damaged: {e}")
                     for r in rows:
                         cols = list(r)
                         conn.execute(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

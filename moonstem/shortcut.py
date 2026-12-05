@@ -130,9 +130,15 @@ def icon_path() -> Path:
 
 
 # ------------------------------------------------------------------------------- shortcuts
+def _powershell() -> str:
+    """Windows PowerShell by its full path: a bare "powershell" is looked up in the current folder first."""
+    p = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(p) if p.exists() else "powershell"
+
+
 def _folders() -> list[Path]:
     start = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-    desktop = subprocess.run(["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+    desktop = subprocess.run([_powershell(), "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
                              capture_output=True, text=True, timeout=30).stdout.strip()
     return [start] + ([Path(desktop)] if desktop else [])
 
@@ -148,10 +154,13 @@ def create() -> list[Path]:
         lnk = folder / f"{NAME}.lnk"
         ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MS_LNK); "
               "$s.TargetPath = $env:MS_EXE; $s.Arguments = '-m moonstem studio'; "
-              "$s.WorkingDirectory = $env:USERPROFILE; $s.IconLocation = $env:MS_ICO + ',0'; "
+              "$s.WorkingDirectory = $env:MS_ROOT; $s.IconLocation = $env:MS_ICO + ',0'; "
               "$s.Description = 'Moonstem Studio: your AI memory map'; $s.Save()")
-        env = {**os.environ, "MS_LNK": str(lnk), "MS_EXE": str(quiet), "MS_ICO": str(ico)}   # no quoting games
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, capture_output=True, text=True, timeout=60)
+        # Start in the code folder: python -m imports from its working folder first, and a "moonstem" folder in
+        # your user folder would otherwise run instead of Moonstem.
+        root = str(Path(__file__).resolve().parent.parent)
+        env = {**os.environ, "MS_LNK": str(lnk), "MS_EXE": str(quiet), "MS_ICO": str(ico), "MS_ROOT": root}   # no quoting games
+        r = subprocess.run([_powershell(), "-NoProfile", "-Command", ps], env=env, capture_output=True, text=True, timeout=60)
         if r.returncode == 0 and lnk.exists():
             made.append(lnk)
     return made

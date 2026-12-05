@@ -84,7 +84,16 @@ def main(argv: list[str]) -> int:
     api = StudioApi()
     import threading
     # warm up the meaning model and caches while the window opens, so the first search is fast
-    threading.Thread(target=lambda: api.recall("warm up", "real"), daemon=True).start()
+    # Load the model BEFORE taking the bridge lock (recall holds it), so the map's first draw doesn't wait.
+    from .. import semantic as _semantic
+
+    def warm():
+        try:
+            _semantic.get_embedder()
+        except Exception:
+            pass
+        api.recall("warm up", "real")
+    threading.Thread(target=warm, daemon=True).start()
     open_window(api)
     try:
         webview.start(private_mode=False)

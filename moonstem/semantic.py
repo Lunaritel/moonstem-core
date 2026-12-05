@@ -272,6 +272,8 @@ def get_embedder() -> Embedder | None:
     global _cached
     if _cached is None and installed():
         _cached = Embedder()
+    elif _cached is not None and not installed():
+        _cached = None                   # turned off (semantic disable) while this program was running
     return _cached
 
 

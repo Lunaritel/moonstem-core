@@ -21,6 +21,7 @@ import sqlite3
 import time
 from datetime import datetime
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
@@ -33,7 +34,8 @@ from . import sessions as _sessions
 from .models import Edge, Hit, Node
 from .guard import find_secret
 from .similarity import Similarity
-from .text import auto_summary, fts_query, hashtags, normalize_keywords, normalize_name, normalize_tags, wikilinks
+from .text import (MAX_BODY, auto_summary, fts_query, hashtags, normalize_keywords, normalize_name, normalize_tags,
+                   one_line, wikilinks)
 
 DEFAULT_SPACES = {
     "school": "Classes, subjects, assignments, tests",
@@ -69,6 +71,14 @@ class SecretError(MoonstemError):
     """Raised when text looks like a password, key or card number. Those never get stored."""
 
 
+def _check_size(*texts) -> None:
+    """Refuse a note body (or summary) too big to be a note: a huge text slows every search and save."""
+    for t in texts:
+        if isinstance(t, str) and len(t) > MAX_BODY:
+            raise MoonstemError(f"too long to save as one note ({len(t):,} characters; the limit is {MAX_BODY:,}). "
+                                "Split it into smaller notes.")
+
+
 def _check_secrets(*texts) -> None:
     for t in texts:
         kind = find_secret(t if isinstance(t, str) else " ".join(t or []))
@@ -91,6 +101,7 @@ class Vault:
         self._batch: int | None = None
         self._touched: set[str] = set()
         self._defer_consolidate = False       # remember_many re-sorts sections once, at the end
+        self._edits: dict[str, int] = {}      # edits in the current action, per world (see _tally_edits)
         # Sessions (Phase 11): this process's writes are recorded under a process session until the
         # Stop hook learns the real one. The MCP server fills in source/project at start.
         self.session_info = {"source": "", "project": "", "title": ""}
@@ -120,6 +131,8 @@ class Vault:
             raise MoonstemError("kind must be 'real' or 'fiction'")
         if self.db.execute("SELECT 1 FROM universes WHERE name = ?", (name,)).fetchone():
             raise MoonstemError(f"universe '{name}' already exists")
+        description = one_line(description, 500)
+        _check_secrets(description)
         with self.db:
             self.db.execute("INSERT INTO universes(name, kind, description, created) VALUES (?,?,?,?)",
                             (name, kind, description, time.time()))
@@ -179,10 +192,12 @@ class Vault:
         - The returned node's .warnings lists same-title notes and near-duplicates. The AI
           decides whether to merge() them or keep them separate.
         """
-        title = title.strip()
+        title = one_line(title)
         if not title:
             raise MoonstemError("title is required")
-        _check_secrets(title, summary, body, list(tags), list(keywords))
+        _check_size(body, summary)
+        tags, keywords = _words_list(tags), _words_list(keywords, split=False)
+        _check_secrets(title, summary, body, tags, keywords)
         universe = self._universe(universe)
         fields = {
             "space": self._space(universe, space),
@@ -223,12 +238,28 @@ class Vault:
         out: list[dict] = []
         good: list[tuple[int, dict]] = []
         for i, it in enumerate(items):
-            title = str(it.get("title") or "").strip()
+            title = str(it.get("title") or "").strip() if isinstance(it, dict) else ""
             try:
+                if not isinstance(it, dict):
+                    raise MoonstemError("each note must be an object with a title")
                 if not title:
                     raise MoonstemError("title is required")
-                _check_secrets(title, it.get("summary", ""), it.get("body", ""),
-                               list(it.get("tags") or []), list(it.get("keywords") or []))
+                # check every field's type here, so a bad one is reported instead of cancelling the batch
+                for f in ("body", "summary", "kind", "universe", "space"):
+                    if it.get(f) is not None and not isinstance(it[f], str):
+                        raise MoonstemError(f"'{f}' must be text")
+                if it.get("importance") is not None:
+                    try:
+                        float(it["importance"])
+                    except (TypeError, ValueError):
+                        raise MoonstemError("'importance' must be a number from 0 to 1")
+                for f in ("tags", "keywords"):
+                    v = it.get(f)
+                    if v is not None and not isinstance(v, str) and \
+                            not (isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v)):
+                        raise MoonstemError(f"'{f}' must be a list of words")
+                _check_secrets(title, it.get("summary") or "", it.get("body") or "",
+                               _words_list(it.get("tags")), _words_list(it.get("keywords"), split=False))
                 universe = self._universe(it.get("universe") or "real")
                 self._space(universe, it.get("space"))
             except MoonstemError as e:
@@ -268,6 +299,13 @@ class Vault:
             raise MoonstemError(f"cannot edit {sorted(bad)}; editable fields: {sorted(EDITABLE)}")
         _check_secrets(*(changes.get(f) for f in ("title", "summary", "body", "tags", "keywords") if changes.get(f)))
         before = self._row(node_id)
+        if "title" in changes:
+            changes["title"] = one_line(changes["title"])
+            if not changes["title"]:
+                raise MoonstemError("title can't be blank")
+        _check_size(changes.get("body"), changes.get("summary"))
+        if "tags" in changes:
+            changes["tags"] = _words_list(changes["tags"])
         if "space" in changes:
             changes["space"] = self._space(before["universe"], changes["space"])
         if "importance" in changes:
@@ -312,10 +350,15 @@ class Vault:
         if keep_id == drop_id:
             raise MoonstemError("cannot merge a node with itself")
         _check_secrets(title or "", summary or "", body or "")
+        _check_size(body, summary)
+        if title is not None:
+            title = one_line(title) or None
         keep, drop = self._row(keep_id), self._row(drop_id)
         if keep["universe"] != drop["universe"]:
             raise WallError("cannot merge notes from different universes")
         with self._op():
+            mentioners = [r[0] for r in self.db.execute(
+                "SELECT src FROM edges WHERE dst IN (?, ?) AND origin = 'wikilink'", (drop_id, keep_id))]
             for e in self.db.execute(f"SELECT {_cols(_db.EDGE_COLS)} FROM edges WHERE src = ? OR dst = ?",
                                      (drop_id, drop_id)).fetchall():
                 self._p_unlink(e["src"], e["dst"], e["rel"])
@@ -343,6 +386,17 @@ class Vault:
             self._p_update(keep_id, changes)
             self._guarded(lambda: _sessions.move_events(self.db, drop_id, keep_id))   # the kept note inherits the dropped one's trail
             self._p_delete(drop_id)
+            # Notes that wrote [[dropped title]] (or [[old title]] if the kept note was renamed) would
+            # otherwise get a new placeholder at their next edit, undoing the merge: point them at the
+            # kept note's title. Logged in this same action, so one undo restores their text too.
+            new_title = changes["title"]
+            for src in dict.fromkeys(mentioners):
+                if src in (keep_id, drop_id):
+                    continue
+                body = self._row(src)["body"]
+                fixed = _retarget_wikilinks(body, {drop["title"], keep["title"]} - {new_title}, new_title)
+                if fixed != body:
+                    self._p_update(src, {"body": fixed})
             self._sync_wikilinks(keep_id)
             self._relink(keep_id)
         return self._node(keep_id)
@@ -368,6 +422,7 @@ class Vault:
             raise WallError(f"'{a['title']}' is in universe '{a['universe']}' but '{b['title']}' is in "
                             f"'{b['universe']}'. Pass cross_universe=True if this crossing is intended.")
         rel = _rel(rel)
+        _check_secrets(note or "")
         with self._op():
             # A deliberate link supersedes any automatic guess between the same two notes.
             for e in self.db.execute("SELECT src, dst, rel FROM edges WHERE origin = 'auto' AND "
@@ -588,8 +643,14 @@ class Vault:
 
     def rename_cluster(self, cluster_id: str, name: str) -> dict:
         """Give a cluster a proper name. It survives re-clustering. Pass '' to go back to the auto name."""
+        name = one_line(name, 80)
+        _check_secrets(name)
         with self.db:
-            cur = self.db.execute("UPDATE clusters SET name = ? WHERE id = ?", (name.strip(), cluster_id))
+            cur = self.db.execute("UPDATE clusters SET name = ? WHERE id = ?", (name, cluster_id))
+            if cur.rowcount:
+                # other programs (the background service) reload their section names when this changes
+                self.db.execute("INSERT OR REPLACE INTO meta(key, value) SELECT 'renamed:' || universe, ? "
+                                "FROM clusters WHERE id = ?", (str(time.time()), cluster_id))
         if not cur.rowcount:
             raise NotFound(f"no cluster '{cluster_id}'")
         self.recaller.forget_cluster_cache()
@@ -721,12 +782,19 @@ class Vault:
         if self._batch is not None:   # already inside an action
             yield
             return
-        self._batch = self.db.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
         self._touched = set()
         self._events = []
+        self._edits = {}
         try:
             with self.db:
+                # Take the write lock BEFORE picking the batch number. Otherwise two programs saving at the
+                # same moment (MCP server, Studio, sync, stop hook) can both pick the same number, and one
+                # undo would then reverse both saves.
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN IMMEDIATE")
+                self._batch = self.db.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM history").fetchone()[0]
                 yield
+                self._tally_edits()
                 self._prune(self._touched)
                 self.refresh_embeddings(self._touched)
                 self._record(self._events)
@@ -848,6 +916,16 @@ class Vault:
         if self.readonly:
             raise MoonstemError("this memory is open read-only")
         _check_secrets(text)
+        # Sorting sections commits on its own, which would end this action halfway: do it afterwards.
+        deferred, self._defer_consolidate = self._defer_consolidate, True
+        try:
+            return self._session_summary(text, ref)
+        finally:
+            self._defer_consolidate = deferred
+            if not deferred:
+                self._maybe_consolidate("real")
+
+    def _session_summary(self, text: str, ref: str | None) -> Node:
         with self._op():
             if ref:
                 row = _sessions.find(self.db, str(ref))
@@ -893,8 +971,21 @@ class Vault:
         row = self._row(nid)
         edges = [dict(e) for e in self.db.execute(
             f"SELECT {_cols(_db.EDGE_COLS)} FROM edges WHERE src = ? OR dst = ?", (nid, nid))]
+        # Deleting the note also removes (by foreign key) its learned ties, its session trail and its
+        # place as a session summary: keep them too, so undo brings the note back whole.
+        extra = {}
+        try:
+            extra = {
+                "assoc": [dict(r) for r in self.db.execute(
+                    "SELECT a, b, strength, uses, updated FROM associations WHERE a = ? OR b = ?", (nid, nid))],
+                "events": [list(r) for r in self.db.execute(
+                    "SELECT session, node_id, kind, n, first, last FROM session_events WHERE node_id = ?", (nid,))],
+                "summary_of": [r[0] for r in self.db.execute("SELECT id FROM sessions WHERE summary_node = ?", (nid,))],
+            }
+        except sqlite3.OperationalError:
+            pass                                   # an older file without these tables
         self.db.execute("DELETE FROM nodes WHERE id = ?", (nid,))
-        self._log("delete", nid, {"node": dict(row), "edges": edges})
+        self._log("delete", nid, {"node": dict(row), "edges": edges, **extra})
 
     def _p_link(self, src: str, dst: str, rel: str, weight: float, note: str, origin: str) -> None:
         prev = self._edge(src, dst, rel)
@@ -923,6 +1014,15 @@ class Vault:
             self._insert("nodes", data["node"])
             for e in data["edges"]:
                 self._insert("edges", e)
+            for a in data.get("assoc", []):
+                if self.db.execute("SELECT COUNT(*) FROM nodes WHERE id IN (?, ?)", (a["a"], a["b"])).fetchone()[0] == 2:
+                    self._insert("associations", a)
+            for ev in data.get("events", []):      # a session pruned since then is simply skipped
+                self.db.execute("INSERT OR IGNORE INTO session_events(session, node_id, kind, n, first, last) "
+                                "SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?)",
+                                (*ev, ev[0]))
+            for sid in data.get("summary_of", []):
+                self.db.execute("UPDATE sessions SET summary_node = ? WHERE id = ? AND summary_node IS NULL", (nid, sid))
         elif op == "link":
             src, dst, rel = data["key"]
             self.db.execute("DELETE FROM edges WHERE src = ? AND dst = ? AND rel = ?", (src, dst, rel))
@@ -931,7 +1031,23 @@ class Vault:
         elif op == "unlink":
             self._insert("edges", data["edge"])
 
+    def _tally_edits(self) -> None:
+        """Count this action's edits per world and local day in meta (edits:<world>:<YYYYMMDD>). History
+        keeps only each note's last few versions, so it can't say how many edits happened in a week."""
+        if not self._edits:
+            return
+        day = datetime.now().strftime("%Y%m%d")
+        cutoff = datetime.fromtimestamp(time.time() - 120 * 86400).strftime("%Y%m%d")
+        for u, n in self._edits.items():
+            self.db.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
+                            "value = CAST(value AS INTEGER) + excluded.value", (f"edits:{u}:{day}", str(n)))
+            self.db.execute("DELETE FROM meta WHERE key LIKE ? AND key < ?", (f"edits:{u}:%", f"edits:{u}:{cutoff}"))
+        self._edits = {}
+
     def _log(self, op: str, node_id: str, data: dict) -> None:
+        if op == "update" and isinstance(data.get("before"), dict):
+            u = data["before"].get("universe")
+            self._edits[u] = self._edits.get(u, 0) + 1
         self.db.execute("INSERT INTO history(at, op, node_id, data, batch, session) VALUES (?,?,?,?,?,?)",
                         (time.time(), op, node_id, json.dumps(data), self._batch, self.session))
         self._touched.add(node_id)
@@ -1013,6 +1129,26 @@ def _semantic_text(row) -> str:
     """The text a note's meaning-vector is computed from."""
     parts = (row["title"], row["summary"], (row["body"] or "")[:2000], row["tags"], row["keywords"])
     return "\n".join(p for p in parts if p)
+
+
+def _words_list(value, split: bool = True) -> list[str]:
+    """Tags/keywords as a list: a plain string is split into words (or kept whole), never into letters."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return value.split() if split else [value]
+    return [str(v) for v in value]
+
+
+def _retarget_wikilinks(body: str, old_titles: set[str], new_title: str) -> str:
+    """Point [[old title]] / [[old title|shown text]] at new_title (case-insensitive), keeping shown text."""
+    olds = {t.strip().lower() for t in old_titles if t and t.strip()}
+    if not olds:
+        return body
+
+    def swap(m):
+        return f"[[{new_title}{m.group(2) or ''}]]" if m.group(1).strip().lower() in olds else m.group(0)
+    return re.sub(r"\[\[([^\]|#\n]+)([#|][^\]\n]*)?\]\]", swap, body)
 
 
 def _touched_ids(entries, deliberate_only: bool = False) -> set[str]:

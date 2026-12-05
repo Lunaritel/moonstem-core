@@ -33,12 +33,13 @@ class UpdateTest(unittest.TestCase):
         git("clone", str(self.remote), str(self.root), cwd=t)           # the computer being updated
         self.pips = []
         self._pip, U._pip = U._pip, lambda root: self.pips.append(root)
+        self._trusted, U.trusted_origin = U.trusted_origin, lambda url: True   # a local stand-in for GitHub
         self._env = {k: os.environ.get(k) for k in ("MOONSTEM_NO_AUTO_UPDATE",)}
         os.environ.pop("MOONSTEM_NO_AUTO_UPDATE", None)
         os.environ.update({k: v for k, v in GIT_ENV.items() if k.startswith("GIT_")})
 
     def tearDown(self):
-        U._pip = self._pip
+        U._pip, U.trusted_origin = self._pip, self._trusted
         for k, v in self._env.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         for k in GIT_ENV:
@@ -86,7 +87,7 @@ class UpdateTest(unittest.TestCase):
         self.assertFalse((self.root / "b.txt").exists())
 
     def test_uncommitted_changes_block_it_but_untracked_files_do_not(self):
-        (self.root / "notes.md").write_text("mine")                       # untracked (like NOTES.md)
+        (self.root / "notes.md").write_text("mine")                       # untracked (like HANDOFF.md)
         self.push_upstream()
         self.assertEqual(U.run(root=self.root, h=self.h)["status"], "updated")
         (self.root / "a.txt").write_text("edited")                        # tracked + modified
@@ -124,7 +125,10 @@ class UpdateTest(unittest.TestCase):
     def test_auto_is_daily_and_can_be_switched_off(self):
         self.push_upstream()
         self.assertTrue(U.due(self.h))
-        self.assertTrue(U.auto(h=self.h, root=self.root).startswith("updated"))
+        head = git("rev-parse", "HEAD", cwd=self.root)
+        self.assertEqual(U.auto(h=self.h, root=self.root), "available")   # notify-only: it never installs by itself
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.root), head)
+        self.assertEqual(U.state(self.h)["available"]["behind"], 1)       # Studio shows the Update button from this
         self.assertFalse(U.due(self.h))                                    # just checked
         self.assertEqual(U.auto(h=self.h, root=self.root), "off or recent")
         U._save_state(self.h, last_check=time.time() - U.AUTO_EVERY - 5, last_attempt=0)
@@ -134,6 +138,12 @@ class UpdateTest(unittest.TestCase):
         U._save_state(self.h, disabled=False)
         os.environ["MOONSTEM_NO_AUTO_UPDATE"] = "1"
         self.assertFalse(U.due(self.h))
+
+    def test_clicking_update_installs_what_was_waiting(self):
+        self.push_upstream()
+        U.auto(h=self.h, root=self.root)
+        self.assertEqual(U.run(root=self.root, h=self.h)["status"], "updated")
+        self.assertIsNone(U.state(self.h).get("available"))
 
     def test_lock_blocks_a_second_update(self):
         self.push_upstream()

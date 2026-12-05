@@ -41,8 +41,25 @@ def main(argv: list[str]) -> int:
     if action == "disable":
         with Vault() as v, v.db:
             v.db.execute("DELETE FROM embeddings")
-        if semantic.model_dir().exists():
-            shutil.rmtree(semantic.model_dir())
+        folder = semantic.model_dir()
+        if folder.exists():
+            # Remove the model's files one by one first: if a running Moonstem program (the background
+            # service, the memory server) has one open, Windows refuses to delete it, but any file missing
+            # is enough for every program to treat meaning search as off (semantic.installed()).
+            left = []
+            for name in semantic.FILES:
+                try:
+                    (folder / name).unlink(missing_ok=True)
+                except OSError:
+                    left.append(name)
+            try:
+                shutil.rmtree(folder)
+            except OSError:
+                left = left or ["(the folder)"]
+            if left:
+                print("✓ meaning search off (vectors removed). Some model files are still in use by a running "
+                      "Moonstem program; restart Claude Code and run this again to delete them.")
+                return 0
         print("✓ meaning search off (model and vectors removed). Word search keeps working as before.")
         return 0
 
