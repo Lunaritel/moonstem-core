@@ -1,0 +1,16 @@
+# Cocoon: install a newer Moonstem if (and only if) it's a version tag signed with the pinned release key,
+# then restart the Duet server. Copy to ~/.config/systemd/user/ with moonstem-update.timer, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now moonstem-update.timer
+[Unit]
+Description=Moonstem signed self-update (installs only versions signed with the pinned release key)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=%h/moonstem/.venv/bin/python -m moonstem update auto --force --restart moonstem-remote.service
+WorkingDirectory=%h/moonstem
+# a failed run (offline at boot, a failed restart) tries again in 15 min instead of tomorrow
+Restart=on-failure
+RestartSec=15min
+UMask=0077
+NoNewPrivileges=yes

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Moonstem signed self-update once a day
+
+[Timer]
+# Pick your own quiet hour; the random delay spreads the restart over the next hour.
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=60min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

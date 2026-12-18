@@ -247,6 +247,7 @@ def _watch(service: Service) -> None:
     Also writes the daily automatic backup (checked at most once an hour)."""
     last_backup_check = 0.0
     last_prune = 0.0
+    soon = None
     while True:
         time.sleep(CHECK_EVERY)
         # One bad tick (say, a code file deleted by an update mid-check) must not kill this thread: without
@@ -270,9 +271,16 @@ def _watch(service: Service) -> None:
                     _log_error()
                 try:
                     from .update import spawn_background as spawn_update
-                    spawn_update()                    # checks for newer code at most daily; only notes it (installing is your click)
+                    spawn_update()                    # daily: installs signed versions if a release key is pinned, else only notes them
                 except Exception:
                     _log_error()
+            try:
+                if soon is None:
+                    from .sync import SoonWatcher
+                    soon = SoonWatcher(service.vault.path)
+                soon.check()                          # sync soon after a save (quiet period, min gap, retry)
+            except Exception:
+                _log_error()
             idle = time.time() - service.last > IDLE_SECONDS
             stale = code_stamp() != service.stamp
             gone = not Path(service.vault.path).exists()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moonstem"
-version = "0.1.11"
+version = "0.1.19"
 description = "A self-organising memory network for AI agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,9 @@ dependencies = []          # the core needs nothing beyond Python itself
 [project.optional-dependencies]
 mcp = ["mcp>=2.3,<3"]          # connecting to Claude / OpenCode: pip install -e ".[mcp]"
 studio = ["pywebview>=5"]      # the Moonstem Studio window: pip install -e ".[studio]"
+# moonstem remote (Claude Duet): floors include the 2026 security fixes (starlette CVE-2026-54282/54283,
+# python-multipart CVE-2026-53540, h11 CVE-2025-43859): pip install -e ".[remote]"
+remote = ["mcp>=2.3,<3", "starlette>=1.3", "uvicorn>=0.30", "h11>=0.16", "python-multipart>=0.0.31"]
 
 [project.scripts]
 moonstem = "moonstem.cli:main"

@@ -6,6 +6,84 @@ fix here comes with a test that failed on the old code and passes on the new one
 Versions: `moonstem/__init__.py` and `pyproject.toml`. Phases and design decisions live in
 [`docs/PLAN.md`](PLAN.md); this file is the bug-fix record.
 
+## v0.1.19 (2026-12-17): release keys can have an end date; `release keygen` takes Enter
+
+New: `python -m moonstem update trust expire <SHA256:...> <YYYY-MM-DD|never>` trusts a pinned release key only
+until the end of that day (UTC). Expiry is judged by online clocks (HTTPS `Date` from github.com, cloudflare.com,
+google.com, the latest answer wins), never by this computer's clock alone, which can be set back; with no answer,
+an expiring key isn't trusted. Useful to retire a key on a computer you'll stop using, while a new key carries on. Tests: `test_an_expiring_key_works_until_its_day_and_not_after`,
+`test_setting_this_computers_clock_back_doesnt_revive_an_expired_key`,
+`test_an_expiring_key_is_refused_when_no_online_clock_answers` and others in `tests/test_update_signed.py`.
+Note: v0.1.18 and older don't know the option and would ignore a key that has one, so set end dates only after a
+computer runs v0.1.19.
+
+Broken: `release keygen` used Git's ssh-keygen, which ignores Enter at the passphrase prompt in PowerShell (and in
+Claude Code's `!` box it left the key with no passphrase). Fix: it uses Windows' own ssh-keygen, like signing.
+
+## v0.1.18 (2026-12-13): `release` signs in one step on Windows
+
+Broken: `python -m moonstem release` hung at the passphrase. It signed with `git tag -s`, and git runs ssh-keygen
+with its input taken away, so the passphrase prompt never got what you typed (Enter did nothing, Ctrl+C didn't stop
+it); Git's own ssh-keygen also ignores Enter in a PowerShell window. v0.1.17 had to be signed by hand.
+Fix: `release` builds the tag text itself, runs `ssh-keygen -Y sign` directly in your window (on Windows, Windows'
+own OpenSSH copy), checks the signature with the same check every computer runs, and only then makes the tag with
+`git mktag` + `git update-ref`. Test: `test_release_shows_the_commits_ignores_unsigned_tags_and_signs` (now also
+checks a real tag lands in the repo).
+
+## v0.1.17 (2026-12-13): signed auto-updates (Phase 17)
+
+New feature, not a bug fix. Updates install by themselves again, but only versions signed with the release key that
+stays on the release PC. Each computer pins the public key once (`python -m moonstem update trust add "<key>"` or
+`--file key.pub`); from then on its daily update fetches the `v*` tags, checks each signature with `ssh-keygen -Y
+verify` against its own `~/.moonstem/release-signers` (never a file from the repo, never git's signing settings),
+and fast-forwards to the newest valid one that is newer than the installed version. Refused: unsigned commits and
+tags, the wrong key, a tag changed after signing, a renamed tag, a tag whose code has another version, a jump that
+isn't a fast-forward, and anything older than what's installed. Each refusal is logged with its reason
+(`~/.moonstem/update.log`, `update status`, Studio). Without a pinned key a computer stays check-only, as before.
+Releases: `python -m moonstem release keygen` once, then `python -m moonstem release` (asks for the passphrase).
+Cocoon: `deploy/cocoon/moonstem-update.timer` runs `update auto --force --restart moonstem-remote.service` daily.
+Tests: `tests/test_update_signed.py`.
+
+## v0.1.16 (2026-12-13): notes sync soon after you save them
+
+| Severity | Bug | Cause | Fix and test |
+|---|---|---|---|
+| Medium | **Notes saved on a laptop could wait hours to reach GitHub.** | A sync ran at most hourly, or when the background service went idle. If the laptop slept first, or an upload failed (say DNS), nothing happened until a later hour; a failed attempt even counted like a success. | The background service checks every 10 s for a fingerprint of the notes that differs from the one stored by the last successful sync; after 60 s with no newer save it starts a sync (never more than once per 2 min, never on pull-only computers). `auto` retries a failed sync after 5 min instead of ~1 h. Failures back off: 5 min, 10, 20... (never past ~1 h), reset by a success; a crash of any kind (disk, database) counts as a failed attempt, and a sync lock held for over 30 min by a live program is recorded in `sync status`. A second sync that finds a fresh lock gives up quietly. The fingerprint also covers universes, spaces and your own section names; the watcher opens the database read-only (a URI that also works for network paths and odd characters) and never creates it. A failure to open the memory is recorded too, a damaged `fail_count` can't stop retries, state files are written through unique temp names, and a section name pulled in by a sync counts as synced (no redundant second sync). Tests: `SoonTest` in `tests/test_sync.py`. |
+
+## v0.1.15 (2026-12-13): the Approve button said "forbidden"
+
+| Severity | Bug | Cause | Fix and test |
+|---|---|---|---|
+| High (feature broken) | **Connecting Claude stopped at "forbidden"** after typing the pairing code. | The approval page sent `Referrer-Policy: no-referrer`. With it, Chrome sends `Origin: null` on the page's own form post, and the cross-site check (only our own origin may post the form) refused it. Our tests sent a hand-made Origin header, so they never saw what a real browser sends. | `Referrer-Policy: same-origin`: the page's own form keeps its real Origin, and other sites (claude.ai after the redirect) still get no referrer. Test: `test_f8_approval_page_keeps_its_own_origin_on_post`. |
+
+## v0.1.14 (2026-12-13): updates through an SSH alias (cocoon)
+
+| Severity | Bug | Cause | Fix and test |
+|---|---|---|---|
+| Low | **Cocoon could never update itself:** `update status` said "'origin' isn't the official Moonstem repo". | Cocoon reads GitHub through the SSH alias `github-moonstem` (its read-only deploy key), and the trust check only knew `github.com` spelled out. | An address `git@<alias>:Lunaritel/moonstem.git` is trusted only if `ssh -G <alias>` says the alias really connects to `github.com`; the alias must start with a letter or digit, so it can't be read as an ssh option. Test: `test_an_ssh_alias_is_trusted_only_if_it_really_is_github`. |
+
+## v0.1.13 (2026-12-13): pull-only sync for the Duet server (Phase 16.2)
+
+New option, not a bug fix. `python -m moonstem sync setup <url> --pull-only` makes a computer that only downloads
+the memory and never uploads. Cocoon, the always-on copy that Claude Duet reads, uses it, so a read-only server can't
+change the shared memory even by accident (recall counters, a stray note). Cocoon's GitHub key is also a read-only
+deploy key, so GitHub itself would refuse an upload. Without a copy on GitHub yet, a pull-only run writes no base. The safety net that stops a sync deleting most of
+this computer's notes still applies on a pull-only copy (only the "removing notes from GitHub" net is skipped).
+Tests: `test_pull_only_downloads_but_never_uploads`, `test_pull_only_still_stops_a_mass_deletion_here`,
+`test_pull_only_with_nothing_on_github_yet`.
+
+## v0.1.12 (2026-12-12): `moonstem remote` for Claude Duet (Phase 16.1)
+
+New feature, not a bug fix. `python -m moonstem remote serve|pair|revoke|status` serves the memory, read-only,
+over Streamable HTTP for Claude Duet, which runs in the cloud and can't reach a local stdio server. It listens on
+127.0.0.1 only (a tunnel such as Tailscale Funnel provides the public HTTPS address) and is its own OAuth server:
+sign-in only while a one-time pairing code from `remote pair` is active, PKCE required, only the claude.ai
+redirect allowed, tokens stored hashed, refresh tokens rotate (reuse cancels the sign-in), Host header check,
+64 KiB body limit on the sign-in routes, cleaned and rotated `remote.log`. Only the 7 read tools exist and the
+database is opened read-only. The sign-in state is in `~/.moonstem/remote.db`, which is never synced or backed up.
+An Opus security review found two denial-of-service gaps (no body limit, a sign-in lockout anyone could trigger)
+and five smaller issues; all were fixed before release. **Tests:** `tests/test_remote.py` (37).
+
 ## v0.1.11 (2026-12-05): the service could fail to start on Windows
 
 **Bug:** on Windows a file can't be replaced while another program has it open. When the service started, it

@@ -37,6 +37,9 @@ FILE = "moonstem-backup.json"
 BRANCH = "data-backup"
 COUNTERS = ("hits", "accessed")        # change on every recall: not real edits
 AUTO_EVERY = 3300                      # seconds between automatic syncs (a bit under an hour)
+RETRY_EVERY = 300                      # ...but after a failed attempt, try again sooner (doubling per failure, up to AUTO_EVERY)
+SOON_QUIET = 60                        # a save is synced once nothing newer has been saved for this long (seconds)
+SOON_MIN_GAP = 120                     # the daemon starts a "sync soon" at most this often
 FULL_PUSH_EVERY = 86400                # counters-only changes are pushed at most once a day
 LOCK_STALE = 1800                      # a lock untouched this long (seconds) was left by a crashed sync
 MASS_DELETE_MIN = 10                   # a sync may remove at most this many notes...
@@ -46,6 +49,14 @@ NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 class SyncError(Exception):
     pass
+
+
+class LockBusy(SyncError):
+    """Another sync holds the lock. A fresh lock is normal and never recorded as a failure; one held
+    longer than LOCK_STALE by a live program (`age` seconds) is recorded, so 'sync status' shows it."""
+    def __init__(self, msg: str, age: float = 0.0):
+        super().__init__(msg)
+        self.age = age
 
 
 # ---------------------------------------------------------------- locations
@@ -71,13 +82,41 @@ def _read_json(path: Path, default=None):
 
 def _write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(_backup.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.{os.urandom(3).hex()}.tmp")   # unique: writers can't clash
+    try:
+        tmp.write_text(_backup.dumps(data), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def state(h: Path | None = None) -> dict:
     return _read_json(home(h) / "sync-state.json", {}) or {}
+
+
+def _failed(st: dict) -> bool:
+    return bool(st.get("last_error")) and st.get("last_attempt", 0) > st.get("last_run", 0)
+
+
+def retry_interval(st: dict) -> float:
+    """Seconds to wait before the next automatic try: AUTO_EVERY normally; after failures 5 min, 10, 20...
+    (doubling per consecutive failure) but never longer than AUTO_EVERY."""
+    if not _failed(st):
+        return AUTO_EVERY
+    try:
+        n = min(max(int(st.get("fail_count") or 1), 1), 12)
+    except (TypeError, ValueError, OverflowError):      # a damaged state file (text, inf...) must not stop retries
+        n = 1
+    return min(AUTO_EVERY, RETRY_EVERY * 2 ** (n - 1))
+
+
+def _note_failure(h, message: str) -> None:
+    try:
+        n = state(h).get("fail_count") or 0
+        n = n if isinstance(n, int) and n > 0 else 0
+        _save_state(h, last_attempt=time.time(), last_error=_redact(message), fail_count=n + 1)
+    except OSError:
+        pass                                            # recording a failure must never hide the real error
 
 
 def _save_state(h: Path | None, **changes) -> None:
@@ -385,8 +424,11 @@ def rebuild(vault, merged: dict) -> None:
 
 # ---------------------------------------------------------------- setup and run
 
-def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dict:
-    """Connect this computer to the repo: make the sync folder and download the data branch if it exists."""
+def setup(url: str, *, allow_public: bool = False, pull_only: bool = False, h: Path | None = None) -> dict:
+    """Connect this computer to the repo: make the sync folder and download the data branch if it exists.
+
+    pull_only: this computer only downloads and never uploads (a read-only copy, e.g. the Duet server).
+    """
     if configured(h):
         raise SyncError(f"already set up ({sync_dir(h)}). Delete that folder and sync-state.json to start over "
                         f"(an old sync-base.json is set aside automatically, so nothing counts as deleted).")
@@ -402,8 +444,8 @@ def setup(url: str, *, allow_public: bool = False, h: Path | None = None) -> dic
     found = _git(["fetch", "origin", BRANCH], d, check=False).returncode == 0
     if found:
         _git(["reset", "--hard", "FETCH_HEAD"], d)
-    _save_state(h, url=_redact(url), branch=BRANCH, set_up=time.time())
-    return {"url": _redact(url), "remote_has_data": found, "folder": str(d)}
+    _save_state(h, url=_redact(url), branch=BRANCH, set_up=time.time(), pull_only=bool(pull_only))
+    return {"url": _redact(url), "remote_has_data": found, "folder": str(d), "pull_only": bool(pull_only)}
 
 
 LOCK_DEAD = 24 * 3600           # a lock this old is stale even if its pid now belongs to another program
@@ -446,6 +488,7 @@ class _Lock:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        age = 0.0
         for _ in range(2):
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -459,11 +502,11 @@ class _Lock:
                         continue
                 except OSError:
                     pass
-                raise SyncError("another sync is already running")
+                raise LockBusy("another sync is already running", age)
             with os.fdopen(fd, "w") as f:
                 f.write(f"{os.getpid()} {time.time()}")
             return self
-        raise SyncError("another sync is already running")
+        raise LockBusy("another sync is already running", age)
 
     def touch(self) -> None:
         try:
@@ -496,8 +539,12 @@ def _fetch(d: Path) -> bool:
     return True
 
 
-def _check_upload(local: dict, base: dict | None, remote: dict | None, merged: dict, allow: bool) -> None:
-    """Safety nets for bugs: refuse a sync that would delete a large part of either copy of the memory."""
+def _check_upload(local: dict, base: dict | None, remote: dict | None, merged: dict, allow: bool,
+                  pull_only: bool = False) -> None:
+    """Safety nets for bugs: refuse a sync that would delete a large part of either copy of the memory.
+
+    pull_only: this computer never uploads, so only the nets for this computer's copy apply.
+    """
     if allow:
         return
     have = {n["id"] for n in local["nodes"]}
@@ -510,6 +557,8 @@ def _check_upload(local: dict, base: dict | None, remote: dict | None, merged: d
     if gone and (gone > max(MASS_DELETE_MIN, MASS_DELETE_SHARE * len(have)) or (have and not keep)):
         raise SyncError(f"stopped: this sync would delete {gone} of your {len(have)} notes. Nothing was changed. "
                         f"If you really deleted them on another computer, run  python -m moonstem sync run --allow-deletions")
+    if pull_only:
+        return
     theirs = {n["id"] for n in (remote or {}).get("nodes", [])}
     removed = len(theirs - keep)
     if removed and removed > max(MASS_DELETE_MIN, MASS_DELETE_SHARE * len(theirs)):
@@ -580,6 +629,7 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
         raise SyncError("sync isn't set up: run  python -m moonstem sync setup <repo-url>")
     d = sync_dir(h)
     url = state(h).get("url", "")
+    pull_only = bool(state(h).get("pull_only"))     # a read-only copy: download only, never upload
     base_path = home(h) / "sync-base.json"
     try:
         with _Lock(h) as lock:
@@ -611,10 +661,12 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                     local = _backup.export(vault)
                     merged = merge(base, local, remote)
                     if not dry_run:
-                        _check_upload(local, base, remote, merged, allow_deletions)
+                        _check_upload(local, base, remote, merged, allow_deletions, pull_only=pull_only)
                     pull = _counts(local, merged)
                     push = _counts(remote, merged) if remote else _counts({"nodes": []}, merged)
-                    result = {"pulled": pull, "pushed": push, "dry_run": dry_run}
+                    if pull_only:
+                        push = {"added": 0, "changed": 0, "removed": 0}
+                    result = {"pulled": pull, "pushed": push, "dry_run": dry_run, "pull_only": pull_only}
                     if dry_run:
                         return result
                     notes_differ = not same_data(merged, local, with_sessions=False)
@@ -626,17 +678,23 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                             result["safety_backup"] = str(safety)
                         apply(vault, merged, local, in_tx=True)
                         rebuild_needed = notes_differ
+                    mark_now = change_mark(vault.db)    # after our own writes, inside the write lock
                     vault.db.commit()
                 finally:
                     if vault.db.in_transaction:
                         vault.db.rollback()         # guards, dry run, or any error: nothing changed
                 if rebuild_needed:
                     rebuild(vault, merged)
+                    # Rebuilding can change what the mark covers (a pulled section name). If no save was made
+                    # meanwhile (the history counter is unchanged), count that as synced too.
+                    later = change_mark(vault.db)
+                    if later.split(":", 1)[0] == mark_now.split(":", 1)[0]:
+                        mark_now = later
                 lock.touch()
 
                 st = state(h)
                 due = time.time() - st.get("last_push", 0) > FULL_PUSH_EVERY and not same_data(merged, remote or merged, loose=False)
-                if remote is None or not same_data(merged, remote) or due:
+                if not pull_only and (remote is None or not same_data(merged, remote) or due):
                     merged["created"] = time.time()
                     _write_json(d / FILE, merged)
                     _git(["add", FILE], d)
@@ -652,13 +710,23 @@ def run(vault, *, dry_run: bool = False, h: Path | None = None, allow_deletions:
                 # not our merge: writing the merge would make those local-only rows look "deleted on the
                 # other computer" at the next sync, and they'd be removed.
                 agreed = merged if result.get("pushed_now") else remote
-                _write_json(base_path, {**agreed, "url": url})
-                _save_state(h, last_run=time.time(), last_error=None, last_result=result)
+                if agreed is not None:                  # (pull-only with nothing on GitHub yet: no base)
+                    _write_json(base_path, {**agreed, "url": url})
+                _save_state(h, last_run=time.time(), last_error=None, last_result=result,
+                            synced_mark=mark_now, fail_count=0)
                 return result
             raise SyncError("GitHub kept changing while syncing; try again")
     except SyncError as e:
         if not dry_run:
-            _save_state(h, last_attempt=time.time(), last_error=_redact(str(e)))
+            if not isinstance(e, LockBusy):
+                _note_failure(h, str(e))
+            elif e.age > LOCK_STALE:                    # a fresh lock is normal; an old one may be a stuck sync
+                _note_failure(h, f"sync lock held since {time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() - e.age))}"
+                                 " (another sync may be stuck)")
+        raise
+    except Exception as e:                              # a crash (disk, database...) counts as a failed attempt too
+        if not dry_run:
+            _note_failure(h, f"{type(e).__name__}: {e}")
         raise
 
 
@@ -666,7 +734,8 @@ def auto(h: Path | None = None) -> str:
     """Background entry point: sync if set up and not done within the last ~hour. Never raises."""
     if not configured(h):
         return "not set up"
-    if time.time() - max(state(h).get("last_run", 0), state(h).get("last_attempt", 0)) < AUTO_EVERY:
+    st = state(h)
+    if time.time() - max(st.get("last_run", 0), st.get("last_attempt", 0)) < retry_interval(st):
         return "recent"
     return _run_with_new_vault(h)
 
@@ -676,12 +745,109 @@ def _run_with_new_vault(h) -> str:
     if not _db.default_path().exists():
         return "no memory file yet"                             # a background sync must never create a database
     try:
-        with Vault(seed=False) as v:
+        vault = Vault(seed=False)
+    except Exception as e:                                      # background: record, never crash
+        _note_failure(h, str(e))
+        return f"error: {e}"
+    try:
+        with vault as v:
             r = run(v, h=h)
         return f"ok: pulled {r['pulled']}, pushed {r['pushed']}"
-    except Exception as e:                                      # background: record, never crash
-        _save_state(h, last_attempt=time.time(), last_error=_redact(str(e)))
+    except LockBusy:
+        return "another sync is already running"                # quiet (run() records a lock stuck for hours)
+    except Exception as e:                                      # run() already recorded it
         return f"error: {e}"
+
+
+def change_mark(conn) -> str:
+    """A cheap fingerprint of what you see and sync, compared for equality (not ordered). It covers: the
+    history counter (AUTOINCREMENT: never goes down, even when undo deletes rows), note count / newest edit
+    time / version sum, link count, universe and space names + descriptions, and your own cluster names
+    (universe, level, name). It leaves out recall counters, learned ties, sessions and derived data
+    (vectors, auto-made sections), which change without you saving anything."""
+    import zlib
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'history'").fetchone()
+    n = conn.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0), COALESCE(SUM(version), 0) FROM nodes").fetchone()
+    e = conn.execute("SELECT COUNT(*) FROM edges").fetchone()
+
+    def fp(sql):
+        rows = conn.execute(sql).fetchall()
+        return f"{len(rows)}.{zlib.crc32(repr([tuple(r) for r in rows]).encode('utf-8'))}"
+    u = fp("SELECT name, kind, description FROM universes ORDER BY name")
+    sp = fp("SELECT universe, name, description FROM spaces ORDER BY universe, name")
+    cl = fp("SELECT universe, level, name FROM clusters WHERE name <> '' ORDER BY universe, level, name")
+    return f"{row[0] if row else 0}:{n[0]}:{n[1]!r}:{n[2]}:{e[0]}:{u}:{sp}:{cl}"
+
+
+def _ro_uri(path) -> str:
+    """A read-only SQLite URI for a path. Not resolve()/as_uri(): resolve turns a mapped drive into a network
+    path, and as_uri() then writes file://server/share, which SQLite refuses (it wants an empty authority:
+    file:////server/share/...). Characters like space ? # & % are percent-encoded."""
+    from urllib.parse import quote
+    p = os.path.abspath(path).replace("\\", "/")
+    if p.startswith("//"):
+        uri = "file://" + quote(p, safe="/")                 # file:////server/share/...
+    elif p.startswith("/"):
+        uri = "file://" + quote(p, safe="/")                 # file:///home/...
+    else:
+        uri = "file:///" + quote(p, safe="/:")               # file:///C:/...
+    return uri + "?mode=ro"
+
+
+class SoonWatcher:
+    """For the background service: notice un-synced saves and start a sync once things go quiet (debounce).
+
+    check() is called every few seconds; it returns True when it started a sync. `now` (default
+    time.monotonic()) times the debounce; `wall` (default time.time()) is compared with the saved state."""
+    def __init__(self, db_path, h: Path | None = None):
+        self.db_path, self.h = db_path, h
+        self.seen = None            # the last mark seen
+        self.changed_at = 0.0       # when it last changed (or when we first looked)
+        self.last_spawn = -1e18
+
+    def _mark(self) -> str | None:
+        """The current mark, or None if there is no readable database (never creates one)."""
+        path = Path(self.db_path)
+        try:
+            if not path.is_file():
+                return None
+            conn = sqlite3.connect(_ro_uri(path), uri=True, timeout=1.0)
+        except (OSError, sqlite3.Error):
+            return None
+        try:
+            return change_mark(conn)
+        except sqlite3.Error:                               # older schema, busy file...: try next tick
+            return None
+        finally:
+            conn.close()
+
+    def check(self, now: float | None = None, wall: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        wall = time.time() if wall is None else wall
+        if not configured(self.h):
+            return False
+        st = state(self.h)
+        if st.get("pull_only"):
+            return False                                    # can't upload: keeps its timer
+        mark = self._mark()
+        if mark is None:
+            return False
+        if mark != self.seen:
+            self.seen, self.changed_at = mark, now
+        if mark == st.get("synced_mark"):
+            return False
+        if now - self.changed_at < SOON_QUIET or now - self.last_spawn < SOON_MIN_GAP:
+            return False
+        if _failed(st) and wall - st.get("last_attempt", 0) < retry_interval(st):
+            return False                                    # it failed: wait out the retry interval
+        try:                                                # a sync is running right now: don't pile on
+            if wall - (home(self.h) / "sync.lock").stat().st_mtime < LOCK_STALE:
+                return False
+        except OSError:
+            pass
+        self.last_spawn = now
+        spawn_background("run")
+        return True
 
 
 def spawn_background(mode: str = "auto") -> None:
@@ -723,17 +889,24 @@ def main(argv: list[str]) -> int:
     try:
         if action == "setup":
             if len(argv) < 2:
-                print("usage: python -m moonstem sync setup <repo-url> [--allow-public]")
+                print("usage: python -m moonstem sync setup <repo-url> [--allow-public] [--pull-only]")
                 return 2
-            r = setup(argv[1], allow_public=("--allow-public" in argv))
-            print(f"✓ connected to {r['url']}" + ("" if r["remote_has_data"] else " (no data there yet)"))
+            r = setup(argv[1], allow_public=("--allow-public" in argv), pull_only=("--pull-only" in argv))
+            print(f"✓ connected to {r['url']}" + ("" if r["remote_has_data"] else " (no data there yet)") +
+                  (" (pull-only: this computer never uploads)" if r["pull_only"] else ""))
             print("  now run:  python -m moonstem sync run")
             return 0
         if action == "auto":
             print(auto())
             return 0
         if action in ("run", "status"):
-            with Vault(seed=False) as v:
+            try:
+                vault = Vault(seed=False)
+            except Exception as e:
+                if action == "run":
+                    _note_failure(None, f"{type(e).__name__}: {e}")     # so the background retry gate engages
+                raise
+            with vault as v:
                 r = run(v, dry_run=(action == "status"), allow_deletions=("--allow-deletions" in argv))
             p, q = r["pulled"], r["pushed"]
             if action == "status":
@@ -741,7 +914,8 @@ def main(argv: list[str]) -> int:
                 print(f"repo: {s.get('url', '?')}\nlast sync: {_ago(s.get('last_run'))}" +
                       (f"\nlast error: {s['last_error']}" if s.get("last_error") else ""))
                 print(f"would download: {p['added']} new, {p['changed']} changed, {p['removed']} removed")
-                print(f"would upload:   {q['added']} new, {q['changed']} changed, {q['removed']} removed")
+                print("would upload:   nothing (pull-only)" if r.get("pull_only") else
+                      f"would upload:   {q['added']} new, {q['changed']} changed, {q['removed']} removed")
             else:
                 print(f"✓ synced. downloaded {p['added']} new, {p['changed']} changed, {p['removed']} removed; "
                       f"uploaded {q['added']} new, {q['changed']} changed, {q['removed']} removed")
@@ -751,5 +925,8 @@ def main(argv: list[str]) -> int:
     except SyncError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    print("usage: python -m moonstem sync setup <repo-url> | run [--allow-deletions] | status | auto")
+    except Exception as e:                      # (run() records its own failures; opening the memory is recorded above)
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print("usage: python -m moonstem sync setup <repo-url> [--pull-only] | run [--allow-deletions] | status | auto")
     return 2

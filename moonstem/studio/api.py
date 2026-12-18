@@ -370,11 +370,17 @@ class StudioApi:
     def update_info(self, check: bool = False) -> dict:
         """Local state by default; check=True also asks GitHub (the same dry run as `update status`)."""
         out = {"enabled": False, "last_check": None, "current": None, "available": None, "reason": None,
+               "signed": False, "installed": None,
                "restart_needed": self._restart_needed}
         try:
             st = _update.state()
             out.update(enabled=_update.enabled(), last_check=st.get("last_check"), reason=st.get("last_why"))
-            waiting = st.get("available")               # found by the daily check (which never installs)
+            out["signed"] = _update.signed_mode()           # Phase 17: verified versions install by themselves
+            out["installed"] = (st.get("installed") or {}).get("tag")
+            if out["signed"] and st.get("refused"):
+                x = st["refused"][0]
+                out["reason"] = f"Refused {x.get('tag')}: {x.get('why')}"
+            waiting = st.get("available")               # found by the daily check (check-only mode)
             if isinstance(waiting, dict):
                 out["available"], out["reason"] = True, f"{waiting.get('behind')} new commit(s)"
             try:

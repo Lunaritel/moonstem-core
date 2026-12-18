@@ -53,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] in (["backup"], ["restore"], ["backups"]):   # JSON backups: backup [file] | restore <file> | backups
         from .backup import main as backup_main
         return backup_main(argv)
+    if argv[:1] == ["release"]:           # sign a release tag (release PC only; asks for the key's passphrase)
+        from .signing import release_main
+        return release_main(argv[1:])
     if argv[:1] == ["update"]:            # keep this program's own code current from GitHub
         from .update import main as update_main
         return update_main(argv[1:])
@@ -62,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["daemon"]:            # background service: run | start | status | stop
         from .daemon import main as daemon_main
         return daemon_main(argv[1:])
+    if argv[:1] == ["remote"]:            # read-only memory over HTTPS for Claude Duet: serve | pair | revoke | status
+        from .remote import main as remote_main
+        return remote_main(argv[1:])
     if argv[:1] == ["semantic"]:          # meaning search: enable / status / disable
         from .semantic_cli import main as semantic_main
         return semantic_main(argv[1:])

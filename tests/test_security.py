@@ -242,6 +242,19 @@ class UpdateOriginTest(unittest.TestCase):
                     "https://evil.com/Lunaritel/moonstem.git", "C:/somewhere/moonstem.git"):
             self.assertFalse(U.trusted_origin(bad), bad)
 
+    def test_an_ssh_alias_is_trusted_only_if_it_really_is_github(self):
+        from unittest import mock
+        from moonstem import update as U
+        url = "git@github-moonstem:Lunaritel/moonstem.git"
+        with mock.patch.object(U, "_ssh_hostname", return_value="github.com") as h:
+            self.assertTrue(U.trusted_origin(url))
+            h.assert_called_with("github-moonstem")
+            self.assertFalse(U.trusted_origin("git@github-moonstem:someone/moonstem.git"))   # wrong owner
+            self.assertFalse(U.trusted_origin("git@-oProxyCommand=x:Lunaritel/moonstem.git"))  # never an ssh option
+        for real in ("evil.com", "github.com.evil.com", ""):                 # alias pointing anywhere else
+            with mock.patch.object(U, "_ssh_hostname", return_value=real):
+                self.assertFalse(U.trusted_origin(url), real)
+
     def test_background_programs_dont_start_in_the_memory_folder(self):
         # python -m imports from its working folder first: a "moonstem" folder dropped in ~/.moonstem would run
         import inspect
