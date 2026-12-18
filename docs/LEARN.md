@@ -1459,3 +1459,18 @@ expiring key isn't trusted at all ("fail closed"). Keys without an end date neve
 ### Why not the date written in the tag
 Every signed tag carries a "tagger" date, but whoever signs writes it. Someone who stole the old key could sign a
 new release and date it 2029-12-01. So the tag's date is never used; only the clocks above are.
+
+## Update fixes (v0.1.20)
+
+### Backoff: why some errors retry soon and others don't
+When something fails, a program has to decide when to try again. If the error is *temporary* (no Wi-Fi,
+GitHub briefly down), trying again soon is right: an hour later it will probably work. If the error is
+*permanent until a person fixes it* (the release key file is empty), trying again every hour only writes the
+same complaint into the log 24 times a day. So Moonstem now sorts errors into two kinds: network problems retry
+after an hour, and "setup" problems wait a day. Waiting longer after an error is called **backoff**.
+
+### Optional extras
+A Python package can have optional parts, called *extras*, written in brackets: `pip install -e ".[remote]"`
+installs Moonstem plus the libraries only the remote server needs. Reinstalling without the brackets keeps
+the old copies of those libraries, so a security fix that raises their minimum version never arrives. The
+updater now works out which extras are installed (by checking for one library from each) and keeps them.

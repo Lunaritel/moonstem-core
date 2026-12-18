@@ -6,6 +6,21 @@ fix here comes with a test that failed on the old code and passes on the new one
 Versions: `moonstem/__init__.py` and `pyproject.toml`. Phases and design decisions live in
 [`docs/PLAN.md`](PLAN.md); this file is the bug-fix record.
 
+## v0.1.20 (2026-12-18): updates keep [remote], work without pip, and a bad key file doesn't spam the log
+
+- **The reinstall dropped the `[remote]` extras.** When `pyproject.toml` changed, `update._pip` reinstalled
+  only `[mcp]` and `[studio]`, so new security minimums for the remote server (starlette, python-multipart, h11)
+  never reached a computer running `moonstem remote` (cocoon). It also always ran `python -m pip`, which an
+  environment made with uv doesn't have. Fix: `[remote]` is kept when uvicorn is installed, and with no pip it
+  runs `uv pip install --python <this python>` (uv found on PATH or in `~/.local/bin`). Tests:
+  `PipCommandTest` in `tests/test_update.py`.
+- **`moonstem remote` without the extras printed a traceback.** Now one line: `pip install -e ".[remote]"`,
+  exit code 1. Test: `RemoteMissingExtrasTest`.
+- **An empty or damaged `release-signers` retried every hour.** Every error counted as "maybe offline", so
+  `update.log` got a line an hour for good. A problem on the computer itself is now a `SetupError` and the
+  automatic check waits a day; being offline still retries after an hour. Tests:
+  `test_bad_key_file_backs_off_to_daily`, `test_offline_still_retries_hourly`.
+
 ## v0.1.19 (2026-12-17): release keys can have an end date; `release keygen` takes Enter
 
 New: `python -m moonstem update trust expire <SHA256:...> <YYYY-MM-DD|never>` trusts a pinned release key only

@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -52,6 +53,11 @@ NO_WINDOW = 0x08000000
 
 class UpdateError(Exception):
     pass
+
+
+class SetupError(UpdateError):
+    """A problem on this computer that retrying won't fix (e.g. an empty or damaged release-signers file).
+    The automatic check then waits a day, not an hour, so update.log doesn't get a line every hour."""
 
 
 def home(h: Path | None = None) -> Path:
@@ -142,14 +148,40 @@ def _out(args: list[str], root: Path) -> str:
     return r.stdout.strip()
 
 
+def _extras() -> list[str]:
+    """The optional parts installed here, found by one module each. uvicorn also comes with [mcp], so [remote] is
+    then added too: harmless, it only brings the higher security minimums of what mcp already installed."""
+    import importlib.util
+    return [x for x, mod in (("mcp", "mcp"), ("studio", "webview"), ("remote", "uvicorn"))
+            if importlib.util.find_spec(mod)]
+
+
+def _uv() -> str | None:
+    """uv's path, for an environment made with uv, which has no pip. systemd's PATH is short,
+    so ~/.local/bin (where uv's installer puts it) is looked at too."""
+    for p in (shutil.which("uv"), Path.home() / ".local" / "bin" / "uv"):
+        if p and Path(p).is_file():
+            return str(p)
+    return None
+
+
+def _pip_cmd(root: Path) -> list[str]:
+    """The reinstall command: pip if this Python has it, else uv pointed at this Python."""
+    import importlib.util
+    extras = _extras()
+    target = f"{root}[{','.join(extras)}]" if extras else str(root)
+    if importlib.util.find_spec("pip"):
+        return [sys.executable, "-m", "pip", "install", "-e", target, "--quiet"]
+    uv = _uv()
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable, "-e", target, "--quiet"]
+    raise UpdateError("can't re-install: this Python has no pip and uv wasn't found")
+
+
 def _pip(root: Path) -> None:
     """Re-run the editable install (only called when pyproject.toml changed). Keeps the optional parts
-    that are installed here ([mcp], [studio]), so a new or changed dependency of theirs arrives too."""
-    import importlib.util
-    extras = [x for x, mod in (("mcp", "mcp"), ("studio", "webview")) if importlib.util.find_spec(mod)]
-    target = f"{root}[{','.join(extras)}]" if extras else str(root)
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "-e", target, "--quiet"],
-                       capture_output=True, text=True, timeout=600,
+    that are installed here ([mcp], [studio], [remote]), so a new or changed dependency of theirs arrives too."""
+    r = subprocess.run(_pip_cmd(root), capture_output=True, text=True, timeout=600,
                        creationflags=NO_WINDOW if os.name == "nt" else 0)
     if r.returncode != 0:
         raise UpdateError(f"pip install failed: {(r.stderr or r.stdout).strip()[-200:]}")
@@ -265,7 +297,7 @@ def _check_signed(root: Path, h, dry_run: bool) -> dict:
     """Signed mode: fast-forward to the newest validly signed tag that's newer than what's installed.
     Tags are looked at newest first and the look stops at the first decision, so old tags cost nothing."""
     if not signing.trusted(h):
-        raise UpdateError(f"{signing.signers_path(h)} has no usable release key, so nothing will be installed: "
+        raise SetupError(f"{signing.signers_path(h)} has no usable release key, so nothing will be installed: "
                           "pin one with python -m moonstem update trust add, or delete the file to go back to "
                           "check-only")
     try:
@@ -431,7 +463,7 @@ def run(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fals
             raise UpdateError(str(e))
     except UpdateError as e:
         if not dry_run:
-            _save_state(h, last_attempt=time.time(), last_error=str(e))
+            _save_state(h, last_attempt=time.time(), last_error=str(e), last_error_setup=isinstance(e, SetupError))
             log(h, f"error: {e}")
         raise
     if not dry_run:
@@ -441,7 +473,7 @@ def run(*, root: Path | None = None, h: Path | None = None, dry_run: bool = Fals
             extra["available"] = None                 # whatever was waiting is installed now
         if r.get("mode") == "signed":
             extra.update(_record_signed(h, r))
-        _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None,
+        _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None, last_error_setup=False,
                     last_status=r["status"], last_why=r.get("why"), **extra)
     return r
 
@@ -455,7 +487,10 @@ def due(h: Path | None = None) -> bool:
     if not enabled(h):
         return False
     s = state(h)
-    wait = RETRY_AFTER_ERROR if s.get("last_error") else AUTO_EVERY     # offline? try again soon, not tomorrow
+    # offline? try again soon, not tomorrow. A setup problem (bad key file) won't fix itself, so wait the full
+    # day, but only while it's still there: once a key is pinned (or the file deleted) the hourly retry is back.
+    stuck = s.get("last_error_setup") and signed_mode(h) and not signing.trusted(h)
+    wait = AUTO_EVERY if stuck or not s.get("last_error") else RETRY_AFTER_ERROR
     return time.time() - max(s.get("last_check", 0), s.get("last_attempt", 0)) >= wait
 
 
@@ -471,11 +506,11 @@ def auto(h: Path | None = None, root: Path | None = None, force: bool = False) -
             return r["status"] + (f" {r['tag']}" if r.get("tag") else "") + (f": {r['why']}" if r.get("why") else "")
         r = check(root=root, h=h, dry_run=True)
         waiting = {"behind": r["behind"], "from": r["from"], "to": r["to"]} if r["status"] == "available" else None
-        _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None,
+        _save_state(h, last_attempt=time.time(), last_check=time.time(), last_error=None, last_error_setup=False,
                     last_status=r["status"], last_why=r.get("why"), available=waiting)
         return r["status"] + (f": {r['why']}" if r.get("why") else "")
     except Exception as e:                                       # background: record, never crash
-        _save_state(h, last_attempt=time.time(), last_error=str(e))
+        _save_state(h, last_attempt=time.time(), last_error=str(e), last_error_setup=isinstance(e, SetupError))
         return f"error: {e}"
 
 

@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from moonstem import update as U
 
@@ -145,11 +146,100 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(U.run(root=self.root, h=self.h)["status"], "updated")
         self.assertIsNone(U.state(self.h).get("available"))
 
+    def test_bad_key_file_backs_off_to_daily(self):
+        from moonstem import signing
+        p = signing.signers_path(self.h)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")                                       # signed mode, but no usable key
+        self.assertTrue(U.auto(h=self.h, root=self.root).startswith("error"))
+        self.assertTrue(U.state(self.h)["last_error_setup"])
+        U._save_state(self.h, last_attempt=time.time() - U.RETRY_AFTER_ERROR - 5)
+        self.assertFalse(U.due(self.h))                        # an hour later: still waiting (it won't fix itself)
+        U._save_state(self.h, last_attempt=time.time() - U.AUTO_EVERY - 5)
+        self.assertTrue(U.due(self.h))                         # a day later: tries again, and tells status why
+        with self.assertRaises(U.SetupError):
+            U.run(root=self.root, h=self.h)
+        p.write_text("not a key")                              # still unusable: still daily
+        U._save_state(self.h, last_attempt=time.time() - U.RETRY_AFTER_ERROR - 5)
+        self.assertFalse(U.due(self.h))
+        p.unlink()                                             # fixed: the hourly retry is back straight away
+        self.assertTrue(U.due(self.h))
+        self.assertIn("no usable release key", U.state(self.h)["last_error"])
+        self.push_upstream()                                   # (back to check-only): the flag clears
+        U.run(root=self.root, h=self.h)
+        self.assertFalse(U.state(self.h)["last_error_setup"])
+
+    def test_offline_still_retries_hourly(self):
+        U._save_state(self.h, last_attempt=time.time() - U.RETRY_AFTER_ERROR - 5, last_error="can't reach",
+                      last_error_setup=False)
+        self.assertTrue(U.due(self.h))
+
     def test_lock_blocks_a_second_update(self):
         self.push_upstream()
         with U._Lock(self.h):
             with self.assertRaises(U.UpdateError):
                 U.run(root=self.root, h=self.h)
+
+
+class PipCommandTest(unittest.TestCase):
+    """The reinstall keeps every optional part installed here ([remote] too) and works without pip (uv)."""
+    def spec(self, present):
+        return lambda name, *a: object() if name in present else None
+
+    def test_keeps_remote_extra(self):
+        with mock.patch("importlib.util.find_spec", self.spec({"pip", "mcp", "uvicorn"})):
+            cmd = U._pip_cmd(Path("/m"))
+        self.assertEqual(cmd[1:4], ["-m", "pip", "install"])
+        self.assertTrue(cmd[-2].endswith("[mcp,remote]"), cmd)
+
+    def test_no_extras(self):
+        with mock.patch("importlib.util.find_spec", self.spec({"pip"})):
+            self.assertEqual(U._pip_cmd(Path("/m"))[-2], str(Path("/m")))
+
+    def test_uv_when_pip_missing(self):
+        with mock.patch("importlib.util.find_spec", self.spec({"mcp", "uvicorn"})), \
+                mock.patch.object(U, "_uv", lambda: "/home/u/.local/bin/uv"):
+            cmd = U._pip_cmd(Path("/m"))
+        self.assertEqual(cmd[:5], ["/home/u/.local/bin/uv", "pip", "install", "--python", U.sys.executable])
+        self.assertTrue(cmd[-2].endswith("[mcp,remote]"))
+
+    def test_neither_pip_nor_uv_is_a_clear_error(self):
+        with mock.patch("importlib.util.find_spec", self.spec(set())), mock.patch.object(U, "_uv", lambda: None):
+            with self.assertRaisesRegex(U.UpdateError, "no pip"):
+                U._pip_cmd(Path("/m"))
+
+
+class RemoteMissingExtrasTest(unittest.TestCase):
+    def test_plain_message_not_traceback(self):
+        import io
+        import sys
+        from contextlib import redirect_stderr
+        from moonstem import cli
+        err = io.StringIO()
+        saved = sys.modules.pop("moonstem.remote", None)
+        try:
+            gone = {k: None for k in list(sys.modules) if k == "mcp" or k.startswith("mcp.")} | {"mcp": None}
+            with mock.patch.dict(sys.modules, gone), redirect_stderr(err):           # as if mcp isn't installed
+                code = cli.main(["remote", "status"])
+        finally:
+            sys.modules.pop("moonstem.remote", None)
+            if saved is not None:
+                sys.modules["moonstem.remote"] = saved
+        self.assertEqual(code, 1)
+        self.assertIn('pip install -e ".[remote]"', err.getvalue())
+
+    def test_own_broken_module_still_raises(self):
+        import sys
+        from moonstem import cli
+        saved = sys.modules.pop("moonstem.remote", None)
+        try:
+            with mock.patch.dict(sys.modules, {"moonstem.remote_auth": None}):    # a bug in Moonstem, not a missing extra
+                with self.assertRaises(ImportError):
+                    cli.main(["remote", "status"])
+        finally:
+            sys.modules.pop("moonstem.remote", None)
+            if saved is not None:
+                sys.modules["moonstem.remote"] = saved
 
 
 if __name__ == "__main__":

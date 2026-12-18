@@ -66,7 +66,14 @@ def main(argv: list[str] | None = None) -> int:
         from .daemon import main as daemon_main
         return daemon_main(argv[1:])
     if argv[:1] == ["remote"]:            # read-only memory over HTTPS for Claude Duet: serve | pair | revoke | status
-        from .remote import main as remote_main
+        try:
+            from .remote import main as remote_main
+        except ImportError as e:          # the [remote] extras aren't installed: say so, no traceback
+            if not e.name or e.name.split(".")[0] == "moonstem":   # our own code broke: show the real error
+                raise
+            print(f"moonstem remote needs the [remote] extras ({e.name} is missing or too old): "
+                  'pip install -e ".[remote]"', file=sys.stderr)
+            return 1
         return remote_main(argv[1:])
     if argv[:1] == ["semantic"]:          # meaning search: enable / status / disable
         from .semantic_cli import main as semantic_main
