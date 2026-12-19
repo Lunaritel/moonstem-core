@@ -113,6 +113,7 @@ button { cursor: pointer; }
 .action-msg { color: var(--muted); transition: opacity 400ms var(--ease); }
 .action-msg.fade { opacity: 0; }
 .action-msg.sticky { color: var(--text); }
+.key-warn { color: #ffcf6b; white-space: nowrap; }
 .pill { height: 30px; padding: 0 14px; border: 1px solid var(--glass-edge); border-radius: 0; background: #000; color: var(--text); font: inherit; font-size: var(--fs-small); }
 .pill:hover { background: rgba(255, 255, 255, 0.14); }
 .pill:disabled, .round:disabled { opacity: 0.5; cursor: default; }

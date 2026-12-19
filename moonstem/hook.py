@@ -54,6 +54,39 @@ def substantive(prompt: str) -> bool:
     return sum(w not in ACK for w in words) >= 3
 
 
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")         # this computer's local date (its own function so tests can set it)
+
+
+def due_key_warnings() -> list[str]:
+    """Release-key warnings, but only the first time each local day on this computer (remembered in the
+    Moonstem home, file "key-warned"). Both the hook and the background service call hook_output, so this is the
+    one shared place. Never raises, never slow: no network, one tiny file."""
+    try:
+        from . import signing
+        warn = signing.key_warnings()
+        if not warn:
+            return []
+        import os
+        mark = default_path().parent / "key-warned"
+        today = _today()
+        try:
+            if mark.read_text(encoding="utf-8").strip() == today:
+                return []
+        except (OSError, ValueError):
+            pass
+        try:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            tmp = mark.with_name(f"{mark.name}.{os.getpid()}.tmp")
+            tmp.write_text(today, encoding="utf-8")
+            os.replace(tmp, mark)
+        except OSError:
+            return []                    # can't remember it: stay quiet rather than nag on every message
+        return warn
+    except Exception:
+        return []
+
+
 def hook_output(context: str | None, prompt: str | None = None) -> str:
     """What Claude Code expects back from a UserPromptSubmit hook ('' = attach nothing).
 
@@ -68,6 +101,11 @@ def hook_output(context: str | None, prompt: str | None = None) -> str:
             shown = "🌙 Moonstem recalled: " + " · ".join(titles[:3]) + extra
     if prompt is not None and substantive(prompt):
         parts.append(SAVE_NOTE)
+    warn = due_key_warnings()
+    if warn:
+        parts.append("Moonstem: tell the user, in a sentence, about this release-key reminder (shown to them too):"
+                     + chr(10) + chr(10).join(warn))
+        shown = (shown + chr(10) if shown else "") + chr(10).join(warn)
     if not parts:
         return ""
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": chr(10).join(parts)}}

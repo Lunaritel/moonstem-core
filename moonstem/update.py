@@ -610,6 +610,7 @@ def _status_lines(s: dict) -> str:
              f", daily run {'on' if enabled() else 'off'}"]
     for k in keys:
         lines.append(f"trusted key: {k['fingerprint']} {k['comment']}".rstrip() + _until(k))
+    lines.extend(signing.key_warnings())
     inst = s.get("installed") or {}
     if inst:
         lines.append(f"installed: {inst.get('tag')} ({str(inst.get('commit'))[:7]})"

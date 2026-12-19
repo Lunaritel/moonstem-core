@@ -6,6 +6,13 @@ fix here comes with a test that failed on the old code and passes on the new one
 Versions: `moonstem/__init__.py` and `pyproject.toml`. Phases and design decisions live in
 [`docs/PLAN.md`](PLAN.md); this file is the bug-fix record.
 
+## v0.1.21 (2026-12-19): a reminder before a release key ends
+
+New: from 30 days before a pinned release key's end date (and after it, until it's removed), Moonstem warns:
+in `update status`, in Studio's update line, and once a day in Claude Code (the first message of the day shows
+it and tells Claude to mention it). The check reads only the local `release-signers` file and this computer's
+clock (it's a reminder, not a security decision, so no network). Tests: `tests/test_key_warning.py`.
+
 ## v0.1.20 (2026-12-18): updates keep [remote], work without pip, and a bad key file doesn't spam the log
 
 - **The reinstall dropped the `[remote]` extras.** When `pyproject.toml` changed, `update._pip` reinstalled

@@ -1474,3 +1474,17 @@ A Python package can have optional parts, called *extras*, written in brackets: 
 installs Moonstem plus the libraries only the remote server needs. Reinstalling without the brackets keeps
 the old copies of those libraries, so a security fix that raises their minimum version never arrives. The
 updater now works out which extras are installed (by checking for one library from each) and keeps them.
+
+## Key end-date reminder (v0.1.21)
+
+### When the computer's own clock is good enough
+In v0.1.19 the computer's clock wasn't trusted to decide whether a key has expired, because someone could set
+it back and make an old key work again. The reminder is different: if the clock is wrong, the worst that can
+happen is a warning shows up a few days early or late. Nothing becomes trusted or untrusted because of it. So
+it uses the local clock, which is instant and needs no internet. The rule of thumb: be strict where a mistake
+lets an attacker in, and keep it simple where a mistake only costs a bit of convenience.
+
+### Showing something once a day
+The hook runs on every message, so a warning there would get annoying fast. Moonstem writes today's date into
+a small file (`~/.moonstem/key-warned`) the first time it shows the warning, and stays quiet while the file
+holds today's date. This "remember when you last did it" trick is how most "don't nag me" features work.

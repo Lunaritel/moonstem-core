@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .. import db as _db
 from .. import sessions as _sessions
+from .. import signing as _signing
 from .. import sync as _sync
 from .. import update as _update
 from ..text import est_tokens
@@ -372,6 +373,7 @@ class StudioApi:
         out = {"enabled": False, "last_check": None, "current": None, "available": None, "reason": None,
                "signed": False, "installed": None,
                "restart_needed": self._restart_needed}
+        out["key_warnings"] = _signing.key_warnings()
         try:
             st = _update.state()
             out.update(enabled=_update.enabled(), last_check=st.get("last_check"), reason=st.get("last_why"))

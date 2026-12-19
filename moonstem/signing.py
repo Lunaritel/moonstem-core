@@ -156,6 +156,33 @@ def last_day(expires: float) -> str:
     return (datetime.fromtimestamp(expires, timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
 
 
+WARN_DAYS = 30
+
+
+def key_warnings(h: Path | None = None, now: float | None = None) -> list[str]:
+    """Reminders about release keys that end within WARN_DAYS or already ended. Uses the local clock on purpose:
+    it is only a reminder, never touches the network, and is fast (the per-message hook calls it). Never raises."""
+    try:
+        now = time.time() if now is None else now
+        out = []
+        for k in trusted(h):
+            exp = k.get("expires")
+            if exp is None:
+                continue
+            short = k["fingerprint"].split(":", 1)[-1][:6]
+            day = last_day(exp)
+            if now >= exp:
+                out.append(f"⚠ release key {short} has ended ({day}): remove it with  python -m moonstem update "
+                           f"trust remove {k['fingerprint']}  (hand-back steps: docs/RELEASE-KEYS.md)")
+            elif exp - now <= WARN_DAYS * 86400:
+                n = -int(-(exp - now) // 86400)
+                out.append(f"⚠ release key {short} ends {day} ({n} days left): see docs/RELEASE-KEYS.md "
+                           "(move signing off that computer, then hand-back steps)")
+        return out
+    except Exception:
+        return []
+
+
 def _write_signers(keys: list[dict], h) -> None:
     p = signers_path(h)
     p.parent.mkdir(parents=True, exist_ok=True)

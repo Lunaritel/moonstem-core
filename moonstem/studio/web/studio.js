@@ -766,7 +766,7 @@ function renderSync() {
   const on = !!(info && info.configured);
   btn.hidden = !on;
   $("sync-ago").hidden = !on;
-  $("actions").hidden = !on && $("update-btn").hidden && !ACT.restart;
+  $("actions").hidden = !on && $("update-btn").hidden && !ACT.restart && $("key-warn").hidden;
   if (!on) return;
   btn.classList.toggle("spinning", ACT.syncing);
   btn.disabled = ACT.syncing;
@@ -791,6 +791,10 @@ function renderUpdate(info) {
   const btn = $("update-btn");
   btn.hidden = !(info && info.available === true) || ACT.restart;
   if (ACT.restart) actionMessage("Restart Studio to finish", true);
+  const warn = (info && info.key_warnings) || [], kw = $("key-warn");   // its own line: other messages never hide it
+  kw.hidden = !warn.length;
+  kw.textContent = warn.map(w => w.split(": ")[0]).join("  ");          // short here; the full text is the tooltip
+  kw.title = warn.join("\n");
   renderSync();
 }
 async function checkUpdate() {
